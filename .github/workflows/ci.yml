@@ -75,13 +75,13 @@ jobs:
       - name: Lite Worker lint & unit tests
         working-directory: lite/worker
         run: |
-          pnpm install --no-frozen-lockfile
+          pnpm install --frozen-lockfile
           pnpm lint
           node --test src/email/junk_mail_policy.test.mjs src/utils/address_policy.test.mjs
       - name: Lite Frontend tests, typecheck & build
         working-directory: lite/frontend
         run: |
-          pnpm install --no-frozen-lockfile
+          pnpm install --frozen-lockfile
           pnpm test
           pnpm typecheck
           pnpm build
