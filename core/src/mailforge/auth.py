@@ -434,15 +434,19 @@ async def list_sessions(
     """List current user's active sessions (never exposes token_hash or csrf_token)."""
     now = datetime.now(UTC)
     rows = (
-        await db.execute(
-            select(UserSession)
-            .where(
-                UserSession.user_id == auth.user.id,
-                UserSession.revoked_at.is_(None),
+        (
+            await db.execute(
+                select(UserSession)
+                .where(
+                    UserSession.user_id == auth.user.id,
+                    UserSession.revoked_at.is_(None),
+                )
+                .order_by(UserSession.created_at.desc())
             )
-            .order_by(UserSession.created_at.desc())
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     items = [
         {
             "id": str(s.id),
@@ -555,13 +559,17 @@ async def reset_password(
 
     # Revoke all active sessions on password reset.
     sessions = (
-        await db.execute(
-            select(UserSession).where(
-                UserSession.user_id == user.id,
-                UserSession.revoked_at.is_(None),
+        (
+            await db.execute(
+                select(UserSession).where(
+                    UserSession.user_id == user.id,
+                    UserSession.revoked_at.is_(None),
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for sess in sessions:
         sess.revoked_at = now
         await cache.delete(sess.token_hash)

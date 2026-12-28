@@ -129,15 +129,23 @@ class TestPolicyAndReservedNames(unittest.TestCase):
         self.assertEqual(kind, "temporary")
         self.assertEqual(exp, now + timedelta(seconds=DEFAULT_TEMP_TTL_SECONDS))
 
-        _, exp_min = validate_alias_kind_and_expiry("temporary", ttl_seconds=MIN_TEMP_TTL_SECONDS, now=now)
+        _, exp_min = validate_alias_kind_and_expiry(
+            "temporary", ttl_seconds=MIN_TEMP_TTL_SECONDS, now=now
+        )
         self.assertEqual(exp_min, now + timedelta(seconds=MIN_TEMP_TTL_SECONDS))
-        _, exp_max = validate_alias_kind_and_expiry("temporary", ttl_seconds=MAX_TEMP_TTL_SECONDS, now=now)
+        _, exp_max = validate_alias_kind_and_expiry(
+            "temporary", ttl_seconds=MAX_TEMP_TTL_SECONDS, now=now
+        )
         self.assertEqual(exp_max, now + timedelta(seconds=MAX_TEMP_TTL_SECONDS))
 
         with self.assertRaises(AddressPolicyError):
-            validate_alias_kind_and_expiry("temporary", ttl_seconds=MIN_TEMP_TTL_SECONDS - 1, now=now)
+            validate_alias_kind_and_expiry(
+                "temporary", ttl_seconds=MIN_TEMP_TTL_SECONDS - 1, now=now
+            )
         with self.assertRaises(AddressPolicyError):
-            validate_alias_kind_and_expiry("temporary", ttl_seconds=MAX_TEMP_TTL_SECONDS + 1, now=now)
+            validate_alias_kind_and_expiry(
+                "temporary", ttl_seconds=MAX_TEMP_TTL_SECONDS + 1, now=now
+            )
 
 
 class TestLeakDetector(unittest.TestCase):
@@ -164,11 +172,27 @@ class TestLeakDetector(unittest.TestCase):
 class TestRulesEngine(unittest.TestCase):
     def test_allow_block_priority_and_safe_glob(self) -> None:
         rules = [
-            SenderRuleSpec("r1", "block", "sender_domain", "subdomain", "ads.example.com", "spam", priority=10),
-            SenderRuleSpec("r2", "allow", "sender_email", "exact", "billing@sub.ads.example.com", "notify", priority=20),
-            SenderRuleSpec("r3", "block", "subject", "contains", "crypto giveaway", "archive", priority=30),
-            SenderRuleSpec("r4", "block", "sender_email", "glob", "*@spam-*.test", "spam", priority=40),
-            SenderRuleSpec("r5", "block", "sender_domain", "exact", "disabled.test", "spam", enabled=False),
+            SenderRuleSpec(
+                "r1", "block", "sender_domain", "subdomain", "ads.example.com", "spam", priority=10
+            ),
+            SenderRuleSpec(
+                "r2",
+                "allow",
+                "sender_email",
+                "exact",
+                "billing@sub.ads.example.com",
+                "notify",
+                priority=20,
+            ),
+            SenderRuleSpec(
+                "r3", "block", "subject", "contains", "crypto giveaway", "archive", priority=30
+            ),
+            SenderRuleSpec(
+                "r4", "block", "sender_email", "glob", "*@spam-*.test", "spam", priority=40
+            ),
+            SenderRuleSpec(
+                "r5", "block", "sender_domain", "exact", "disabled.test", "spam", enabled=False
+            ),
         ]
 
         res_allow = evaluate_rules(rules, sender="billing@sub.ads.example.com", subject="Invoice")
@@ -284,12 +308,14 @@ class TestI18nAndFeatureFlags(unittest.TestCase):
         self.assertFalse(defaults.telegram_bot)
         self.assertFalse(defaults.passkeys)
 
-        custom = load_feature_flags({
-            "MF_FF_LEAK_DETECTOR": "false",
-            "MF_FF_PASSKEYS": "1",
-            "MF_FF_TELEGRAM_BOT": "yes",
-            "MF_FF_PRIVACY_SHIELD": "invalid_value",
-        })
+        custom = load_feature_flags(
+            {
+                "MF_FF_LEAK_DETECTOR": "false",
+                "MF_FF_PASSKEYS": "1",
+                "MF_FF_TELEGRAM_BOT": "yes",
+                "MF_FF_PRIVACY_SHIELD": "invalid_value",
+            }
+        )
         self.assertFalse(custom.leak_detector)
         self.assertTrue(custom.passkeys)
         self.assertTrue(custom.telegram_bot)

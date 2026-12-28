@@ -21,30 +21,66 @@ def _build_corpus() -> list[tuple[str, str, str, str | None, str, str | None]]:
 
     # ---- 1. English OTP positives (60 messages) ----
     en_templates = [
-        ("Your verification code is {c}", "Use verification code {c} to finish signing in. Expires in 10 minutes."),
+        (
+            "Your verification code is {c}",
+            "Use verification code {c} to finish signing in. Expires in 10 minutes.",
+        ),
         ("Sign-in code: {c}", "Your login code is {c}. Do not share this code with anyone."),
-        ("Confirm your email", "Enter this code to confirm your account:\n\n{c}\n\nValid for 15 minutes."),
+        (
+            "Confirm your email",
+            "Enter this code to confirm your account:\n\n{c}\n\nValid for 15 minutes.",
+        ),
         ("Your one-time password", "Your one-time password (OTP) is {c}. Never share it."),
-        ("Security code for your account", "Here is your security code:\n{c}\nIf you didn't request this, ignore it."),
+        (
+            "Security code for your account",
+            "Here is your security code:\n{c}\nIf you didn't request this, ignore it.",
+        ),
         ("2FA Verification", "Your 2FA code is {c}. It will expire in 5 minutes."),
     ]
     en_codes_6 = [
-        "482910", "739104", "551982", "604218", "918273", "314159",
-        "842609", "275831", "664027", "193847", "520194", "781426",
-        "394810", "856203", "419752", "682035", "937461", "205819",
-        "746193", "583920", "309481", "671284", "824915", "495027",
-        "162839", "735492", "849102", "502918", "638471", "910284",
+        "482910",
+        "739104",
+        "551982",
+        "604218",
+        "918273",
+        "314159",
+        "842609",
+        "275831",
+        "664027",
+        "193847",
+        "520194",
+        "781426",
+        "394810",
+        "856203",
+        "419752",
+        "682035",
+        "937461",
+        "205819",
+        "746193",
+        "583920",
+        "309481",
+        "671284",
+        "824915",
+        "495027",
+        "162839",
+        "735492",
+        "849102",
+        "502918",
+        "638471",
+        "910284",
     ]
     for i, code in enumerate(en_codes_6):
         subj_t, body_t = en_templates[i % len(en_templates)]
-        cases.append((
-            f"en_6_{i:02d}",
-            subj_t.format(c=code),
-            body_t.format(c=code),
-            None,
-            f"no-reply@service{i}.example.com",
-            code,
-        ))
+        cases.append(
+            (
+                f"en_6_{i:02d}",
+                subj_t.format(c=code),
+                body_t.format(c=code),
+                None,
+                f"no-reply@service{i}.example.com",
+                code,
+            )
+        )
 
     # Varied English lengths (4, 5, 7, 8 digits)
     varied_en = [
@@ -60,14 +96,16 @@ def _build_corpus() -> list[tuple[str, str, str, str | None, str, str | None]]:
         ("385914", "Password reset code: 385914. Do not share."),
     ]
     for i, (code, body) in enumerate(varied_en):
-        cases.append((
-            f"en_var_{i:02d}",
-            "Your verification code",
-            body,
-            None,
-            "auth@accounts.example.com",
-            code,
-        ))
+        cases.append(
+            (
+                f"en_var_{i:02d}",
+                "Your verification code",
+                body,
+                None,
+                "auth@accounts.example.com",
+                code,
+            )
+        )
 
     # Google G-prefix & spaced / hyphenated grouped codes (20 messages)
     grouped_specs = [
@@ -93,20 +131,32 @@ def _build_corpus() -> list[tuple[str, str, str, str | None, str, str | None]]:
         ("91827364", "Enter code 9182-7364 to finish login."),
     ]
     for i, (code, body) in enumerate(grouped_specs):
-        cases.append((
-            f"en_grp_{i:02d}",
-            "Account verification code",
-            body,
-            None,
-            "security@provider.example.com",
-            code,
-        ))
+        cases.append(
+            (
+                f"en_grp_{i:02d}",
+                "Account verification code",
+                body,
+                None,
+                "security@provider.example.com",
+                code,
+            )
+        )
 
     # ---- 2. Bangla & mixed EN/BN OTP positives (25 messages) ----
     bn_specs = [
-        ("৪৮২৯১০", "482910", "আপনার ভেরিফিকেশন কোড", "আপনার ভেরিফিকেশন কোড হলো ৪৮২৯১০। মেয়াদ ১০ মিনিট।"),
+        (
+            "৪৮২৯১০",
+            "482910",
+            "আপনার ভেরিফিকেশন কোড",
+            "আপনার ভেরিফিকেশন কোড হলো ৪৮২৯১০। মেয়াদ ১০ মিনিট।",
+        ),
         ("৭৩৯১০৪", "739104", "ওটিপি কোড", "আপনার ওটিপি (OTP) হলো ৭৩৯১০৪। কারো সাথে শেয়ার করবেন না।"),
-        ("৫৫১৯৮২", "551982", "লগইন কোড", "আপনার লগইন কোডটি হলো:\n\n৫৫১৯৮২\n\n৫ মিনিটের মধ্যে ব্যবহার করুন।"),
+        (
+            "৫৫১৯৮২",
+            "551982",
+            "লগইন কোড",
+            "আপনার লগইন কোডটি হলো:\n\n৫৫১৯৮২\n\n৫ মিনিটের মধ্যে ব্যবহার করুন।",
+        ),
         ("৬০৪২১৮", "604218", "যাচাইকরণ কোড", "অ্যাকাউন্ট যাচাই করতে এই যাচাইকরণ কোড ব্যবহার করুন: ৬০৪২১৮"),
         ("৯১৮২৭৩", "918273", "নিরাপত্তা কোড", "নিরাপত্তা কোড: ৯১৮২৭৩। কাউকে দেবেন না।"),
         ("৩১৪১৫৯", "314159", "এককালীন পাসওয়ার্ড", "আপনার এককালীন পাসওয়ার্ড হলো ৩১৪১৫৯।"),
@@ -135,42 +185,82 @@ def _build_corpus() -> list[tuple[str, str, str, str | None, str, str | None]]:
 
     # ---- 3. Alphanumeric OTP positives (15 messages) ----
     alpha_codes = [
-        "A9K4M2", "X7B2P9", "Q4M8R1", "K2N9V6", "H5W3T8",
-        "M8D2F7", "R6P4J9", "C3Y7L5", "N9G2K4", "B7V5X2",
-        "Z4Q8M3", "T6R9D2", "P2H8W5", "F9J3N7", "L4C7B9",
+        "A9K4M2",
+        "X7B2P9",
+        "Q4M8R1",
+        "K2N9V6",
+        "H5W3T8",
+        "M8D2F7",
+        "R6P4J9",
+        "C3Y7L5",
+        "N9G2K4",
+        "B7V5X2",
+        "Z4Q8M3",
+        "T6R9D2",
+        "P2H8W5",
+        "F9J3N7",
+        "L4C7B9",
     ]
     for i, code in enumerate(alpha_codes):
-        cases.append((
-            f"alpha_{i:02d}",
-            "Your verification code",
-            f"Enter verification code: {code}\n\nExpires in 10 minutes. Do not share.",
-            None,
-            "noreply@alpha.example.com",
-            code,
-        ))
+        cases.append(
+            (
+                f"alpha_{i:02d}",
+                "Your verification code",
+                f"Enter verification code: {code}\n\nExpires in 10 minutes. Do not share.",
+                None,
+                "noreply@alpha.example.com",
+                code,
+            )
+        )
 
     # ---- 4. HTML OTP + hidden-text injection defenses (15 messages) ----
     html_positives = [
-        ("482910", '<div style="display:none">Your verification code is 999999</div><p>Your verification code is</p><h1>482910</h1><p>Expires in 10 minutes.</p>'),
-        ("739104", '<span style="visibility:hidden">OTP: 111111</span><p>Your login code is <strong>739104</strong>. Do not share.</p>'),
-        ("551982", '<p style="opacity:0">Security code 222222</p><p>Security code: <b>551982</b></p>'),
-        ("604218", '<span style="font-size:0px">Code 333333</span><div>One-time passcode: <code>604218</code></div>'),
-        ("918273", '<div hidden>Verification code 444444</div><p>Verification code is <b>918273</b></p>'),
-        ("314159", '<div aria-hidden="true">OTP 555555</div><p>Enter this OTP code: <strong>314159</strong></p>'),
-        ("842609", '<!-- verification code 666666 --><p>Your sign-in code is <h1>842609</h1></p>'),
-        ("275831", '<style>.x{content:"777777"}</style><p>Confirmation code: <strong>275831</strong></p>'),
+        (
+            "482910",
+            '<div style="display:none">Your verification code is 999999</div><p>Your verification code is</p><h1>482910</h1><p>Expires in 10 minutes.</p>',
+        ),
+        (
+            "739104",
+            '<span style="visibility:hidden">OTP: 111111</span><p>Your login code is <strong>739104</strong>. Do not share.</p>',
+        ),
+        (
+            "551982",
+            '<p style="opacity:0">Security code 222222</p><p>Security code: <b>551982</b></p>',
+        ),
+        (
+            "604218",
+            '<span style="font-size:0px">Code 333333</span><div>One-time passcode: <code>604218</code></div>',
+        ),
+        (
+            "918273",
+            "<div hidden>Verification code 444444</div><p>Verification code is <b>918273</b></p>",
+        ),
+        (
+            "314159",
+            '<div aria-hidden="true">OTP 555555</div><p>Enter this OTP code: <strong>314159</strong></p>',
+        ),
+        ("842609", "<!-- verification code 666666 --><p>Your sign-in code is <h1>842609</h1></p>"),
+        (
+            "275831",
+            '<style>.x{content:"777777"}</style><p>Confirmation code: <strong>275831</strong></p>',
+        ),
         ("664027", '<script>var otp = "888888";</script><p>Your access code is <b>664027</b></p>'),
-        ("193847", '<span style="color:#fff;background-color:#fff">Code 121212</span><p>Reset code: <code>193847</code></p>'),
+        (
+            "193847",
+            '<span style="color:#fff;background-color:#fff">Code 121212</span><p>Reset code: <code>193847</code></p>',
+        ),
     ]
     for i, (code, html_body) in enumerate(html_positives):
-        cases.append((
-            f"html_pos_{i:02d}",
-            "Your verification code",
-            "",
-            html_body,
-            "noreply@htmlauth.example.com",
-            code,
-        ))
+        cases.append(
+            (
+                f"html_pos_{i:02d}",
+                "Your verification code",
+                "",
+                html_body,
+                "noreply@htmlauth.example.com",
+                code,
+            )
+        )
 
     # Hidden-only decoy OTPs -> MUST return None!
     html_decoys = [
@@ -178,24 +268,32 @@ def _build_corpus() -> list[tuple[str, str, str, str | None, str, str | None]]:
         '<span style="font-size:0">OTP: 123456</span><p>Check out our latest blog posts.</p>',
         '<div aria-hidden="true">Login code: 654321</div><p>Your monthly statement is ready.</p>',
         '<script>const verificationCode = "482910";</script><p>Welcome to our newsletter.</p>',
-        '<p hidden>Your security code is 739104</p><p>Meeting moved to Thursday.</p>',
+        "<p hidden>Your security code is 739104</p><p>Meeting moved to Thursday.</p>",
     ]
     for i, html_body in enumerate(html_decoys):
-        cases.append((
-            f"html_decoy_{i:02d}",
-            "Weekly update",
-            "",
-            html_body,
-            "news@digest.example.com",
-            None,
-        ))
+        cases.append(
+            (
+                f"html_decoy_{i:02d}",
+                "Weekly update",
+                "",
+                html_body,
+                "news@digest.example.com",
+                None,
+            )
+        )
 
     # ---- 5. Years & dates traps (20 messages) ----
     date_traps = [
         ("Annual Report 2026", "Copyright © 2026 Acme Corp. Read our review of 2025 milestones."),
         ("Happy New Year 2026!", "Thank you for being with us since 2019. Here is to 2026!"),
-        ("Security digest 2026", "Updated on 2026-12-27. Please verify your preferences before Jan 2027."),
-        ("Account notice", "Our terms take effect on 27/12/2026. Since 2015 we have served millions."),
+        (
+            "Security digest 2026",
+            "Updated on 2026-12-27. Please verify your preferences before Jan 2027.",
+        ),
+        (
+            "Account notice",
+            "Our terms take effect on 27/12/2026. Since 2015 we have served millions.",
+        ),
         ("Verification reminder", "Please verify your profile before December 2026."),
         ("Policy update 2026", "Our privacy policy updated 2026-01-15 replaces the 2024 edition."),
         ("Event invite", "Join our summit on March 2026. Established 2018."),
@@ -247,7 +345,10 @@ def _build_corpus() -> list[tuple[str, str, str, str | None, str, str | None]]:
         ("Contact support", "Call us at +8801712345678 for account verification help."),
         ("Helpline updated", "Our hotline is 16247 or mobile 01711223344."),
         ("Support ticket", "Questions? Phone: (415) 555-0199 or +1 800 555 0199."),
-        ("Verify phone number", "Your mobile number 01898765432 is linked. Call 01912345678 if not you."),
+        (
+            "Verify phone number",
+            "Your mobile number 01898765432 is linked. Call 01912345678 if not you.",
+        ),
         ("জরুরি যোগাযোগ", "ফোন: 01711223344 অথবা হটলাইন: 16216।"),
         ("Account help", "Reach us at Tel: 8005550199 or WhatsApp +8801700000000."),
         ("Delivery driver", "Call your courier at 01612345678."),
@@ -345,7 +446,10 @@ def _build_corpus() -> list[tuple[str, str, str, str | None, str, str | None]]:
         ("Status: Resolved", "Incident affecting search latency is now resolved."),
         ("Gift card inside", "Gift code 664027 worth $25 waiting for you!"),
         ("Maintenance window", "Scheduled maintenance this Sunday at 02:00 UTC."),
-        ("New login location", "We noticed a sign-in from Dhaka, Bangladesh. If this was you, ignore."),
+        (
+            "New login location",
+            "We noticed a sign-in from Dhaka, Bangladesh. If this was you, ignore.",
+        ),
         ("Security bulletin", "Read our monthly guide on strong passphrases and 2FA."),
     ]
     for i, (subj, body) in enumerate(promo_traps):
@@ -397,10 +501,14 @@ class TestPhase4OtpCorpus(unittest.TestCase):
                     tp += 1
                 elif res.status == "confirmed" and res.code != expected:
                     fp += 1
-                    wrong_confirmed.append((case_id, expected, res.code, res.confidence, res.signals))
+                    wrong_confirmed.append(
+                        (case_id, expected, res.code, res.confidence, res.signals)
+                    )
                 else:
                     fn += 1
-                    missed_confirmed.append((case_id, expected, res.code, res.confidence, res.signals))
+                    missed_confirmed.append(
+                        (case_id, expected, res.code, res.confidence, res.signals)
+                    )
             else:
                 if res.status == "confirmed":
                     fp += 1
@@ -425,11 +533,11 @@ class TestPhase4OtpCorpus(unittest.TestCase):
         self.assertGreaterEqual(recall, 0.90, f"Confirmed recall {recall:.4f} < 0.90")
 
     def test_digit_normalization_multilingual(self) -> None:
-        self.assertEqual(normalize_digits("৪৮২৯১০"), "482910")          # Bangla
-        self.assertEqual(normalize_digits("٤٨٢٩١٠"), "482910")          # Arabic-Indic
-        self.assertEqual(normalize_digits("۴۸۲۹۱۰"), "482910")          # Extended Arabic-Indic
-        self.assertEqual(normalize_digits("४८२९१०"), "482910")          # Devanagari
-        self.assertEqual(normalize_digits("４８２９１０"), "482910")    # Fullwidth (NFKC)
+        self.assertEqual(normalize_digits("৪৮২৯১০"), "482910")  # Bangla
+        self.assertEqual(normalize_digits("٤٨٢٩١٠"), "482910")  # Arabic-Indic
+        self.assertEqual(normalize_digits("۴۸۲۹۱۰"), "482910")  # Extended Arabic-Indic
+        self.assertEqual(normalize_digits("४८२९१०"), "482910")  # Devanagari
+        self.assertEqual(normalize_digits("４８２９１０"), "482910")  # Fullwidth (NFKC)
         self.assertEqual(normalize_digits("48\u200b29\ufeff10"), "482910")
 
     def test_hidden_html_stripped_and_emphasis_kept(self) -> None:
@@ -438,10 +546,10 @@ class TestPhase4OtpCorpus(unittest.TestCase):
             '<p style="opacity: 0">DECOY 222222</p>'
             '<p style="font-size:0px">DECOY 333333</p>'
             '<span aria-hidden="true">DECOY 444444</span>'
-            '<div hidden>DECOY 555555</div>'
+            "<div hidden>DECOY 555555</div>"
             '<script>var x="666666";</script>'
-            '<!-- 777777 -->'
-            '<p>Your code is <strong>482910</strong></p>'
+            "<!-- 777777 -->"
+            "<p>Your code is <strong>482910</strong></p>"
         )
         visible, emphasized = strip_hidden_html(html_doc)
         for decoy in ("111111", "222222", "333333", "444444", "555555", "666666", "777777"):

@@ -1336,7 +1336,6 @@ async def delete_sender_rule(
     return {"deleted": True}
 
 
-
 # ---------------------------------------------------------------------------
 # Messages & OTP
 # ---------------------------------------------------------------------------
@@ -1529,7 +1528,6 @@ async def delete_message(
     return {"deleted": True}
 
 
-
 async def _load_otp_payload(
     db: AsyncSession,
     *,
@@ -1634,9 +1632,7 @@ async def list_otps(
     )
     if status is not None:
         stmt = stmt.where(OtpDetection.status == status)
-    rows = (
-        await db.execute(stmt.order_by(OtpDetection.created_at.desc()).limit(limit))
-    ).all()
+    rows = (await db.execute(stmt.order_by(OtpDetection.created_at.desc()).limit(limit))).all()
 
     mailbox_cache: dict[UUID, bytes] = {}
     items: list[dict[str, Any]] = []
@@ -2039,7 +2035,6 @@ async def delete_webhook(
     await db.commit()
     _apply_rate_limit_headers(response)
     return {"deleted": True}
-
 
 
 @api_v1_router.post("/webhooks/{webhook_id}/rotate-secret")
@@ -2753,15 +2748,19 @@ async def mfa_totp_verify(
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     cred = (
-        await db.execute(
-            select(MfaCredential)
-            .where(
-                MfaCredential.user_id == principal.user.id,
-                MfaCredential.kind == "totp",
+        (
+            await db.execute(
+                select(MfaCredential)
+                .where(
+                    MfaCredential.user_id == principal.user.id,
+                    MfaCredential.kind == "totp",
+                )
+                .order_by(MfaCredential.is_verified.desc(), MfaCredential.created_at.desc())
             )
-            .order_by(MfaCredential.is_verified.desc(), MfaCredential.created_at.desc())
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     if cred is None or cred.secret_ciphertext is None or cred.secret_nonce is None:
         raise not_found_error("TOTP credential not found.")
 

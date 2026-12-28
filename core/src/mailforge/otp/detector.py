@@ -223,16 +223,38 @@ _GROUPED_CODE_RE = re.compile(
     r"(?<![\d+])(?:(\d{3})[ -](\d{3})|(\d{4})[ -](\d{4})|(\d{2}) (\d{2}) (\d{2}))(?![\d-])"
 )
 _PLAIN_NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d{4,10})(?![A-Za-z0-9])")
-_ALPHANUM_CODE_RE = re.compile(
-    r"(?<![A-Za-z0-9/_-])([A-Z0-9]{6,8})(?![A-Za-z0-9/_-])"
-)
+_ALPHANUM_CODE_RE = re.compile(r"(?<![A-Za-z0-9/_-])([A-Z0-9]{6,8})(?![A-Za-z0-9/_-])")
 
-_NON_CODE_ALPHANUM_BLOCKLIST = frozenset({
-    "HTTP10", "HTTP11", "HTTPS2", "SHA256", "SHA512", "COVID19", "OFFICE365",
-    "OAUTH2", "BASE64", "WIN10", "WIN11", "IPHONE15", "IPHONE16", "PIXEL9",
-    "Q12026", "Q22026", "Q32026", "Q42026", "2025Q1", "2025Q2", "2025Q3", "2025Q4",
-    "2026Q1", "2026Q2", "2026Q3", "2026Q4",
-})
+_NON_CODE_ALPHANUM_BLOCKLIST = frozenset(
+    {
+        "HTTP10",
+        "HTTP11",
+        "HTTPS2",
+        "SHA256",
+        "SHA512",
+        "COVID19",
+        "OFFICE365",
+        "OAUTH2",
+        "BASE64",
+        "WIN10",
+        "WIN11",
+        "IPHONE15",
+        "IPHONE16",
+        "PIXEL9",
+        "Q12026",
+        "Q22026",
+        "Q32026",
+        "Q42026",
+        "2025Q1",
+        "2025Q2",
+        "2025Q3",
+        "2025Q4",
+        "2026Q1",
+        "2026Q2",
+        "2026Q3",
+        "2026Q4",
+    }
+)
 _ALPHANUM_PREFIX_TRAP_RE = re.compile(
     r"^(?:INV|ORD|TRK|TRX|TXN|REF|SKU|PKG|BOX|FLT|BKG|TKT|DOC|ID|NO|PO|ZIP|UPS|DHL|FDX)\d+",
     re.IGNORECASE,
@@ -460,13 +482,11 @@ def _score_candidate(
     has_weak_doc = _has_keyword_word(full_lower, _WEAK_OTP_KEYWORDS)
     has_strong_subj = _has_keyword(subject_lower, _STRONG_OTP_KEYWORDS)
     has_weak_subj = _has_keyword_word(subject_lower, _WEAK_OTP_KEYWORDS)
-    has_strong_near = (
-        _has_keyword(window_lower, _STRONG_OTP_KEYWORDS)
-        or _has_keyword(prev_line_lower, _STRONG_OTP_KEYWORDS)
+    has_strong_near = _has_keyword(window_lower, _STRONG_OTP_KEYWORDS) or _has_keyword(
+        prev_line_lower, _STRONG_OTP_KEYWORDS
     )
-    has_weak_near = (
-        _has_keyword_word(window_lower, _WEAK_OTP_KEYWORDS)
-        or _has_keyword_word(prev_line_lower, _WEAK_OTP_KEYWORDS)
+    has_weak_near = _has_keyword_word(window_lower, _WEAK_OTP_KEYWORDS) or _has_keyword_word(
+        prev_line_lower, _WEAK_OTP_KEYWORDS
     )
     has_any_otp_context = has_strong_doc or has_weak_doc or has_strong_subj or has_weak_subj
 
@@ -581,9 +601,8 @@ def _score_candidate(
         score -= 0.55
         signals.append("trap_hash_id")
 
-    if (
-        _TRAP_TRANSACTION_WIDE_RE.search(line_text)
-        and not _has_keyword(line_text.lower(), _STRONG_OTP_KEYWORDS)
+    if _TRAP_TRANSACTION_WIDE_RE.search(line_text) and not _has_keyword(
+        line_text.lower(), _STRONG_OTP_KEYWORDS
     ):
         score -= 0.65
         signals.append("trap_transaction_line")

@@ -77,7 +77,9 @@ async def _register_and_login(
     assert r_reg.status_code == 201
     async with factory() as db:
         user = (
-            await db.execute(select(models.User).where(models.User.email_normalized == email.lower()))
+            await db.execute(
+                select(models.User).where(models.User.email_normalized == email.lower())
+            )
         ).scalar_one()
         user.is_verified = True
         user.is_admin = is_admin
@@ -114,7 +116,9 @@ async def phase6_env():
         await conn.run_sync(Base.metadata.create_all)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="https://api.mailforge.test") as client:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://api.mailforge.test"
+    ) as client:
         yield app, client, settings
 
     await app.state.engine.dispose()
@@ -192,7 +196,9 @@ async def test_e2e_ingest_bangla_otp_dedupe_attachment_leak_and_rules(phase6_env
         subject="Promo",
         body_text="Hello from unexpected domain",
     )
-    assert (await client.post("/internal/v1/ingest", content=raw2, headers=hdrs2)).status_code == 202
+    assert (
+        await client.post("/internal/v1/ingest", content=raw2, headers=hdrs2)
+    ).status_code == 202
     r_msgs2 = await client.get(f"/api/v1/temporary-inboxes/{inbox['id']}/messages")
     leak_flags = {m["sender_domain"]: m["leak_flagged"] for m in r_msgs2.json()["items"]}
     assert leak_flags["other-domain.example"] is True
@@ -210,7 +216,9 @@ async def test_e2e_ingest_bangla_otp_dedupe_attachment_leak_and_rules(phase6_env
         subject="Blocked ad",
         body_text="Buy now",
     )
-    assert (await client.post("/internal/v1/ingest", content=raw3, headers=hdrs3)).status_code == 202
+    assert (
+        await client.post("/internal/v1/ingest", content=raw3, headers=hdrs3)
+    ).status_code == 202
     r_spam = await client.get("/api/v1/messages?folder=spam")
     assert any(m["sender_domain"] == "blocked.example" for m in r_spam.json()["items"])
 
@@ -260,7 +268,11 @@ async def test_openapi_generated_cross_tenant_isolation_sweep(phase6_env):
     rule = (
         await client.post(
             f"/api/v1/aliases/{alias['id']}/rules",
-            json={"match_field": "sender_domain", "match_pattern": "noisy.example", "action": "archive"},
+            json={
+                "match_field": "sender_domain",
+                "match_pattern": "noisy.example",
+                "action": "archive",
+            },
             headers=_session_headers(csrf_a),
         )
     ).json()
@@ -278,7 +290,9 @@ async def test_openapi_generated_cross_tenant_isolation_sweep(phase6_env):
         body_text="Your verification code is 123456",
         attachment_name="doc.txt",
     )
-    assert (await client.post("/internal/v1/ingest", content=raw_eml, headers=ingest_hdrs)).status_code == 202
+    assert (
+        await client.post("/internal/v1/ingest", content=raw_eml, headers=ingest_hdrs)
+    ).status_code == 202
     msg_id = (await client.get("/api/v1/messages")).json()["items"][0]["id"]
     att_id = (await client.get(f"/api/v1/messages/{msg_id}")).json()["attachments"][0]["id"]
     api_key = (
@@ -292,7 +306,11 @@ async def test_openapi_generated_cross_tenant_isolation_sweep(phase6_env):
     # Insert a webhook + delivery directly (bypassing DNS for offline test).
     async with factory() as db:
         user_a = (
-            await db.execute(select(models.User).where(models.User.email_normalized == "owner-a@external.example"))
+            await db.execute(
+                select(models.User).where(
+                    models.User.email_normalized == "owner-a@external.example"
+                )
+            )
         ).scalar_one()
         hook = models.Webhook(
             user_id=user_a.id,
@@ -344,8 +362,13 @@ async def test_openapi_generated_cross_tenant_isolation_sweep(phase6_env):
             json={
                 "name": "B key",
                 "scopes": [
-                    "aliases:read", "aliases:write", "messages:read",
-                    "messages:write", "otp:read", "inboxes:write", "webhooks:write",
+                    "aliases:read",
+                    "aliases:write",
+                    "messages:read",
+                    "messages:write",
+                    "otp:read",
+                    "inboxes:write",
+                    "webhooks:write",
                 ],
             },
             headers=_session_headers(csrf_b),
@@ -453,7 +476,9 @@ async def test_scopes_admin_rbac_burn_and_100_alias_limit(phase6_env):
     assert r_hook_denied.status_code == 403
 
     # Non-admin denied admin endpoints.
-    assert (await client.get("/api/v1/admin/overview", headers={"X-API-Key": otp_key})).status_code == 403
+    assert (
+        await client.get("/api/v1/admin/overview", headers={"X-API-Key": otp_key})
+    ).status_code == 403
 
     # Invalid API key denied.
     plaintext_bogus, _, _ = generate_api_key()
@@ -528,7 +553,9 @@ async def test_scopes_admin_rbac_burn_and_100_alias_limit(phase6_env):
     # 100-alias limit enforcement (bulk-seed 99 active aliases, 100th succeeds, 101st -> 409).
     async with factory() as db:
         admin_user = (
-            await db.execute(select(models.User).where(models.User.email_normalized == "admin@external.example"))
+            await db.execute(
+                select(models.User).where(models.User.email_normalized == "admin@external.example")
+            )
         ).scalar_one()
         mailbox = (
             await db.execute(select(models.Mailbox).where(models.Mailbox.user_id == admin_user.id))
@@ -549,10 +576,16 @@ async def test_scopes_admin_rbac_burn_and_100_alias_limit(phase6_env):
         await db.commit()
 
     assert (
-        await client.post("/api/v1/aliases", json={"local_part": "slotfinal"}, headers=_session_headers(csrf_adm))
+        await client.post(
+            "/api/v1/aliases", json={"local_part": "slotfinal"}, headers=_session_headers(csrf_adm)
+        )
     ).status_code == 201
     assert (
-        await client.post("/api/v1/aliases", json={"local_part": "slotoverflow"}, headers=_session_headers(csrf_adm))
+        await client.post(
+            "/api/v1/aliases",
+            json={"local_part": "slotoverflow"},
+            headers=_session_headers(csrf_adm),
+        )
     ).status_code == 409
 
 
@@ -679,7 +712,9 @@ async def test_clock_controlled_temp_inbox_expiry_and_tombstone_preservation(pha
         subject="Temp OTP 654321",
         body_text="Your verification code is 654321",
     )
-    assert (await client.post("/internal/v1/ingest", content=raw_eml, headers=ingest_hdrs)).status_code == 202
+    assert (
+        await client.post("/internal/v1/ingest", content=raw_eml, headers=ingest_hdrs)
+    ).status_code == 202
 
     future = datetime.now(UTC) + timedelta(minutes=10)
     async with factory() as db:
@@ -717,4 +752,6 @@ async def test_clock_controlled_temp_inbox_expiry_and_tombstone_preservation(pha
         subject="Late mail",
         body_text="Should reject",
     )
-    assert (await client.post("/internal/v1/ingest", content=raw2, headers=hdrs2)).status_code == 404
+    assert (
+        await client.post("/internal/v1/ingest", content=raw2, headers=hdrs2)
+    ).status_code == 404

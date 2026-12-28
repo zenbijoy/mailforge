@@ -6,14 +6,38 @@ from dataclasses import dataclass
 from email.utils import parseaddr
 
 # Common two-level public suffixes (heuristic eTLD+1 without external network/PSL dep)
-_TWO_LEVEL_SUFFIXES = frozenset({
-    "co.uk", "org.uk", "gov.uk", "ac.uk",
-    "com.au", "net.au", "org.au", "edu.au",
-    "com.bd", "net.bd", "org.bd", "edu.bd", "gov.bd", "ac.bd",
-    "co.jp", "ne.jp", "or.jp",
-    "co.in", "net.in", "org.in", "gov.in", "ac.in",
-    "com.br", "com.mx", "co.nz", "com.sg", "com.cn", "co.za",
-})
+_TWO_LEVEL_SUFFIXES = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "gov.uk",
+        "ac.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "edu.au",
+        "com.bd",
+        "net.bd",
+        "org.bd",
+        "edu.bd",
+        "gov.bd",
+        "ac.bd",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "co.in",
+        "net.in",
+        "org.in",
+        "gov.in",
+        "ac.in",
+        "com.br",
+        "com.mx",
+        "co.nz",
+        "com.sg",
+        "com.cn",
+        "co.za",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

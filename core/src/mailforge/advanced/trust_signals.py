@@ -143,9 +143,7 @@ def evaluate_trust_signals(
     sender_domain = _extract_domain(sender)
     reply_to_domain = _extract_domain(reply_to) or None
 
-    is_punycode, has_homoglyph_risk, domain_warnings = detect_punycode_and_homoglyphs(
-        sender_domain
-    )
+    is_punycode, has_homoglyph_risk, domain_warnings = detect_punycode_and_homoglyphs(sender_domain)
     warnings = list(domain_warnings)
 
     if auth.spf in ("fail", "softfail", "permerror"):
@@ -166,11 +164,7 @@ def evaluate_trust_signals(
                 f"Reply-To domain '{reply_to_domain}' differs from sender '{sender_domain}'"
             )
 
-    if (
-        has_homoglyph_risk
-        or auth.dmarc == "fail"
-        or (auth.spf == "fail" and auth.dkim == "fail")
-    ):
+    if has_homoglyph_risk or auth.dmarc == "fail" or (auth.spf == "fail" and auth.dkim == "fail"):
         level = "warning"
     elif (
         warnings

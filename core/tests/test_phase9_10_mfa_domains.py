@@ -55,7 +55,9 @@ async def _register_and_login(
     assert r_reg.status_code == 201
     async with factory() as db:
         user = (
-            await db.execute(select(models.User).where(models.User.email_normalized == email.lower()))
+            await db.execute(
+                select(models.User).where(models.User.email_normalized == email.lower())
+            )
         ).scalar_one()
         user.is_verified = True
         await db.commit()
@@ -81,7 +83,9 @@ async def mfa_domain_env():
         await conn.run_sync(Base.metadata.create_all)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="https://api.mailforge.test") as client:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://api.mailforge.test"
+    ) as client:
         yield app, client, settings
 
     await app.state.engine.dispose()
@@ -283,17 +287,13 @@ async def test_custom_domains_dns_verify_and_cross_tenant_isolation(mfa_domain_e
     assert (
         await client.post(f"/api/v1/domains/{dom['id']}/verify", headers=hdrs_b)
     ).status_code == 404
-    assert (
-        await client.delete(f"/api/v1/domains/{dom['id']}", headers=hdrs_b)
-    ).status_code == 404
+    assert (await client.delete(f"/api/v1/domains/{dom['id']}", headers=hdrs_b)).status_code == 404
 
     # Owner A can delete their own domain
     client.cookies.clear()
     client.cookies.set("mf_session", sess_a, domain="api.mailforge.test")
     client.cookies.set("mf_csrf", csrf_a, domain="api.mailforge.test")
-    assert (
-        await client.delete(f"/api/v1/domains/{dom['id']}", headers=hdrs_a)
-    ).status_code == 200
+    assert (await client.delete(f"/api/v1/domains/{dom['id']}", headers=hdrs_a)).status_code == 200
 
 
 async def test_stalwart_1x_jmap_adapter_uses_jmap_only():
@@ -309,7 +309,11 @@ async def test_stalwart_1x_jmap_adapter_uses_jmap_only():
         if "create" in call[1]:
             return httpx.Response(
                 200,
-                json={"methodResponses": [["Principal/set", {"created": {"c1": {"id": "p-123"}}}, "0"]]},
+                json={
+                    "methodResponses": [
+                        ["Principal/set", {"created": {"c1": {"id": "p-123"}}}, "0"]
+                    ]
+                },
             )
         if "update" in call[1]:
             return httpx.Response(

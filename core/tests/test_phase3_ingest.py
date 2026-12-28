@@ -45,7 +45,9 @@ VECTOR_SIGNATURE = "v1=ab5acc8bb5c5aa0ce018e4a3f8b6920c9acebeaa67bb76c53057f8a42
 
 def test_hmac_matches_edge_worker_cross_language_vector() -> None:
     digest = compute_body_sha256(VECTOR_BODY)
-    sig = compute_signature(VECTOR_SECRET, VECTOR_TIMESTAMP, VECTOR_RECIPIENT, VECTOR_SENDER, VECTOR_BODY)
+    sig = compute_signature(
+        VECTOR_SECRET, VECTOR_TIMESTAMP, VECTOR_RECIPIENT, VECTOR_SENDER, VECTOR_BODY
+    )
     assert digest == VECTOR_BODY_SHA256
     assert sig == VECTOR_SIGNATURE
 
@@ -64,32 +66,48 @@ def test_hmac_matches_edge_worker_cross_language_vector() -> None:
 def test_hmac_rejects_stale_future_tampered_and_bad_format() -> None:
     # Stale (> 300 s)
     ok, reason = verify_ingest_signature(
-        VECTOR_SECRET, VECTOR_RECIPIENT, VECTOR_SENDER,
-        str(VECTOR_TIMESTAMP), VECTOR_SIGNATURE, VECTOR_BODY,
+        VECTOR_SECRET,
+        VECTOR_RECIPIENT,
+        VECTOR_SENDER,
+        str(VECTOR_TIMESTAMP),
+        VECTOR_SIGNATURE,
+        VECTOR_BODY,
         now_ts=VECTOR_TIMESTAMP + 301,
     )
     assert (ok, reason) == (False, "stale_timestamp")
 
     # Future (> 300 s)
     ok, reason = verify_ingest_signature(
-        VECTOR_SECRET, VECTOR_RECIPIENT, VECTOR_SENDER,
-        str(VECTOR_TIMESTAMP), VECTOR_SIGNATURE, VECTOR_BODY,
+        VECTOR_SECRET,
+        VECTOR_RECIPIENT,
+        VECTOR_SENDER,
+        str(VECTOR_TIMESTAMP),
+        VECTOR_SIGNATURE,
+        VECTOR_BODY,
         now_ts=VECTOR_TIMESTAMP - 301,
     )
     assert (ok, reason) == (False, "stale_timestamp")
 
     # Tampered body
     ok, reason = verify_ingest_signature(
-        VECTOR_SECRET, VECTOR_RECIPIENT, VECTOR_SENDER,
-        str(VECTOR_TIMESTAMP), VECTOR_SIGNATURE, VECTOR_BODY + b"!",
+        VECTOR_SECRET,
+        VECTOR_RECIPIENT,
+        VECTOR_SENDER,
+        str(VECTOR_TIMESTAMP),
+        VECTOR_SIGNATURE,
+        VECTOR_BODY + b"!",
         now_ts=VECTOR_TIMESTAMP,
     )
     assert (ok, reason) == (False, "signature_mismatch")
 
     # Wrong signature prefix/format
     ok, reason = verify_ingest_signature(
-        VECTOR_SECRET, VECTOR_RECIPIENT, VECTOR_SENDER,
-        str(VECTOR_TIMESTAMP), "sha256=abc", VECTOR_BODY,
+        VECTOR_SECRET,
+        VECTOR_RECIPIENT,
+        VECTOR_SENDER,
+        str(VECTOR_TIMESTAMP),
+        "sha256=abc",
+        VECTOR_BODY,
         now_ts=VECTOR_TIMESTAMP,
     )
     assert (ok, reason) == (False, "invalid_signature_format")
@@ -128,15 +146,25 @@ def test_mime_parser_limits_and_hostile_fixtures() -> None:
     for i in range(depth):
         b = f"b{i}".encode()
         nested = (
-            b"Content-Type: multipart/mixed; boundary=\"" + b + b"\"\r\n\r\n"
-            + b"--" + b + b"\r\n" + nested + b"\r\n--" + b + b"--\r\n"
+            b'Content-Type: multipart/mixed; boundary="'
+            + b
+            + b'"\r\n\r\n'
+            + b"--"
+            + b
+            + b"\r\n"
+            + nested
+            + b"\r\n--"
+            + b
+            + b"--\r\n"
         )
     with pytest.raises(MimeLimitError, match="depth"):
         parse_email_bytes(nested, max_depth=8)
 
     # 2. Too many parts (100 > max_parts=64)
     parts = [b"--bb\r\nContent-Type: text/plain\r\n\r\nx\r\n" for _ in range(100)]
-    many_parts = b"Content-Type: multipart/mixed; boundary=\"bb\"\r\n\r\n" + b"".join(parts) + b"--bb--\r\n"
+    many_parts = (
+        b'Content-Type: multipart/mixed; boundary="bb"\r\n\r\n' + b"".join(parts) + b"--bb--\r\n"
+    )
     with pytest.raises(MimeLimitError, match="part count"):
         parse_email_bytes(many_parts, max_parts=64)
 
@@ -152,17 +180,16 @@ def test_mime_parser_limits_and_hostile_fixtures() -> None:
         b"Subject: OTP\r\n"
         b"Authentication-Results: mx.cloudflare.net; spf=pass; dkim=pass; dmarc=fail\r\n"
         b"MIME-Version: 1.0\r\n"
-        b"Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n"
+        b'Content-Type: multipart/mixed; boundary="mix"\r\n\r\n'
         b"--mix\r\n"
-        b"Content-Type: text/plain; charset=\"utf-8\"\r\n"
-        b"Content-Transfer-Encoding: 8bit\r\n\r\n"
-        + "আপনার লগইন কোড ৪৮২৯১০".encode() + b"\r\n"
+        b'Content-Type: text/plain; charset="utf-8"\r\n'
+        b"Content-Transfer-Encoding: 8bit\r\n\r\n" + "আপনার লগইন কোড ৪৮২৯১০".encode() + b"\r\n"
         b"--mix\r\n"
-        b"Content-Type: text/plain; charset=\"invalid-charset-xyz\"\r\n\r\n"
+        b'Content-Type: text/plain; charset="invalid-charset-xyz"\r\n\r\n'
         b"fallback\xffbytes\r\n"
         b"--mix\r\n"
-        b"Content-Type: text/html; name=\"../../evil.html\"\r\n"
-        b"Content-Disposition: attachment; filename=\"../../evil.html\"\r\n\r\n"
+        b'Content-Type: text/html; name="../../evil.html"\r\n'
+        b'Content-Disposition: attachment; filename="../../evil.html"\r\n\r\n'
         b"<script>alert(1)</script>\r\n"
         b"--mix--\r\n"
     )
@@ -183,9 +210,9 @@ def test_mime_parser_limits_and_hostile_fixtures() -> None:
 
 def test_nh3_sanitizer_blocks_scripts_svg_js_urls_and_remote_images() -> None:
     dirty = (
-        '<p>Hello <strong>world</strong></p>'
-        '<script>alert(1)</script>'
-        '<style>body{display:none}</style>'
+        "<p>Hello <strong>world</strong></p>"
+        "<script>alert(1)</script>"
+        "<style>body{display:none}</style>"
         '<svg onload="alert(2)"><circle /></svg>'
         '<iframe src="https://evil.example"></iframe>'
         '<a href="javascript:alert(3)" onclick="alert(4)">Click</a>'
@@ -248,9 +275,20 @@ class _FakeStore:
         return self.created, "rcpt-1"
 
 
-def _make_req(body: bytes = VECTOR_BODY, recipient: str = VECTOR_RECIPIENT, sig: str | None = None, ts: int = VECTOR_TIMESTAMP) -> IngestRequest:
-    signature = sig if sig is not None else compute_signature(VECTOR_SECRET, ts, recipient, VECTOR_SENDER, body)
-    return IngestRequest(recipient=recipient, sender=VECTOR_SENDER, timestamp=str(ts), signature=signature, body=body)
+def _make_req(
+    body: bytes = VECTOR_BODY,
+    recipient: str = VECTOR_RECIPIENT,
+    sig: str | None = None,
+    ts: int = VECTOR_TIMESTAMP,
+) -> IngestRequest:
+    signature = (
+        sig
+        if sig is not None
+        else compute_signature(VECTOR_SECRET, ts, recipient, VECTOR_SENDER, body)
+    )
+    return IngestRequest(
+        recipient=recipient, sender=VECTOR_SENDER, timestamp=str(ts), signature=signature, body=body
+    )
 
 
 async def test_handle_ingest_status_mapping() -> None:
@@ -264,16 +302,22 @@ async def test_handle_ingest_status_mapping() -> None:
     assert store_ok.committed == 1
 
     # 200 duplicate
-    r200 = await handle_ingest(_make_req(), policy, _FakeStore(duplicate_id="rcpt-0"), now_ts=VECTOR_TIMESTAMP)
+    r200 = await handle_ingest(
+        _make_req(), policy, _FakeStore(duplicate_id="rcpt-0"), now_ts=VECTOR_TIMESTAMP
+    )
     assert r200.status_code == 200
     assert r200.status == "duplicate"
 
     # 200 concurrent duplicate
-    r200_race = await handle_ingest(_make_req(), policy, _FakeStore(created=False), now_ts=VECTOR_TIMESTAMP)
+    r200_race = await handle_ingest(
+        _make_req(), policy, _FakeStore(created=False), now_ts=VECTOR_TIMESTAMP
+    )
     assert r200_race.status_code == 200
 
     # 401 bad signature
-    r401 = await handle_ingest(_make_req(sig="v1=" + "0" * 64), policy, _FakeStore(), now_ts=VECTOR_TIMESTAMP)
+    r401 = await handle_ingest(
+        _make_req(sig="v1=" + "0" * 64), policy, _FakeStore(), now_ts=VECTOR_TIMESTAMP
+    )
     assert r401.status_code == 401
 
     # 404 unknown / tombstoned / expired / reserved
@@ -283,20 +327,28 @@ async def test_handle_ingest_status_mapping() -> None:
         RecipientLookup(exists=True, expired=True, user_id="u1", alias_id="a1"),
         RecipientLookup(exists=True, reserved=True, user_id="u1", alias_id="a1"),
     ]:
-        r404 = await handle_ingest(_make_req(), policy, _FakeStore(lookup=bad_lookup), now_ts=VECTOR_TIMESTAMP)
+        r404 = await handle_ingest(
+            _make_req(), policy, _FakeStore(lookup=bad_lookup), now_ts=VECTOR_TIMESTAMP
+        )
         assert r404.status_code == 404
 
     # 413 oversize
     big_body = b"X" * 2048
-    r413 = await handle_ingest(_make_req(body=big_body), policy, _FakeStore(), now_ts=VECTOR_TIMESTAMP)
+    r413 = await handle_ingest(
+        _make_req(body=big_body), policy, _FakeStore(), now_ts=VECTOR_TIMESTAMP
+    )
     assert r413.status_code == 413
 
     # 429 rate limit
-    r429 = await handle_ingest(_make_req(), policy, _FakeStore(rate_ok=False), now_ts=VECTOR_TIMESTAMP)
+    r429 = await handle_ingest(
+        _make_req(), policy, _FakeStore(rate_ok=False), now_ts=VECTOR_TIMESTAMP
+    )
     assert r429.status_code == 429
 
     # 507 quota exceeded
-    r507 = await handle_ingest(_make_req(), policy, _FakeStore(quota_ok=False), now_ts=VECTOR_TIMESTAMP)
+    r507 = await handle_ingest(
+        _make_req(), policy, _FakeStore(quota_ok=False), now_ts=VECTOR_TIMESTAMP
+    )
     assert r507.status_code == 507
 
     # 500 storage error (Edge Worker buffers for retry)

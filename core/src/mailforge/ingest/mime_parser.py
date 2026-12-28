@@ -16,16 +16,27 @@ MAX_MIME_PARTS = 64
 MAX_HEADER_BYTES = 64 * 1024
 MAX_DECODED_BODY_BYTES = 10 * 1024 * 1024
 
-_DANGEROUS_INLINE_TYPES = frozenset({
-    "text/html",
-    "application/xhtml+xml",
-    "image/svg+xml",
-    "application/javascript",
-    "text/javascript",
-})
-_DANGEROUS_INLINE_EXTENSIONS = frozenset({
-    ".html", ".htm", ".xhtml", ".svg", ".svgz", ".js", ".mjs", ".xml",
-})
+_DANGEROUS_INLINE_TYPES = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "application/javascript",
+        "text/javascript",
+    }
+)
+_DANGEROUS_INLINE_EXTENSIONS = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".svg",
+        ".svgz",
+        ".js",
+        ".mjs",
+        ".xml",
+    }
+)
 _AUTH_RESULT_RE = re.compile(
     r"(?:^|;)\s*(spf|dkim|dmarc)(?:/\d+)?\s*=\s*([a-z0-9_-]+)",
     re.IGNORECASE,
@@ -34,9 +45,18 @@ _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEADER_SEP_CRLF = b"\r\n\r\n"
 _HEADER_SEP_LF = b"\n\n"
-_SUPPORTED_AUTH_VALUES = frozenset({
-    "none", "neutral", "pass", "fail", "softfail", "policy", "temperror", "permerror",
-})
+_SUPPORTED_AUTH_VALUES = frozenset(
+    {
+        "none",
+        "neutral",
+        "pass",
+        "fail",
+        "softfail",
+        "policy",
+        "temperror",
+        "permerror",
+    }
+)
 
 
 class MimeLimitError(ValueError):
@@ -106,7 +126,7 @@ def _is_dangerous_inline(filename: str, content_type: str) -> bool:
 def _decode_payload_bytes(payload: bytes, charset: str | None) -> str:
     candidates: list[str] = []
     if charset:
-        cleaned = charset.strip().strip('"\'')
+        cleaned = charset.strip().strip("\"'")
         if cleaned:
             try:
                 candidates.append(codecs.lookup(cleaned).name)

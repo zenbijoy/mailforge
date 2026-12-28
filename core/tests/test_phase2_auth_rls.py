@@ -57,7 +57,9 @@ async def app_and_client():
         await conn.run_sync(Base.metadata.create_all)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="https://api.mailforge.test") as client:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://api.mailforge.test"
+    ) as client:
         yield app, client, settings
 
     await app.state.engine.dispose()
@@ -133,7 +135,12 @@ def test_argon2id_dek_wrapping_and_api_key_format():
 def test_external_recovery_email_rejects_managed_domains():
     managed = ["mailforge.test", "other.example"]
     assert validate_external_recovery_email("Alice@Gmail.COM", managed) == "alice@gmail.com"
-    for bad in ("me@mailforge.test", "me@sub.mailforge.test", "me@other.example", "αlice@gmail.com"):
+    for bad in (
+        "me@mailforge.test",
+        "me@sub.mailforge.test",
+        "me@other.example",
+        "αlice@gmail.com",
+    ):
         with pytest.raises(ValueError):
             validate_external_recovery_email(bad, managed)
 
@@ -236,12 +243,16 @@ async def test_full_auth_lifecycle_csrf_rotation_uniformity(app_and_client):
     verify_token = generate_opaque_token(32)
     async with factory() as db:
         user = (
-            await db.execute(select(models.User).where(models.User.email_normalized == "alice@external.example"))
+            await db.execute(
+                select(models.User).where(models.User.email_normalized == "alice@external.example")
+            )
         ).scalar_one()
         assert user.password_hash.startswith("$argon2id$")
         assert user.is_verified is False
         profile = (
-            await db.execute(select(models.UserProfile).where(models.UserProfile.user_id == user.id))
+            await db.execute(
+                select(models.UserProfile).where(models.UserProfile.user_id == user.id)
+            )
         ).scalar_one()
         assert profile.wrapped_dek and profile.dek_nonce
         user.verification_token_hash = sha256_hex(verify_token)
@@ -296,7 +307,11 @@ async def test_full_auth_lifecycle_csrf_rotation_uniformity(app_and_client):
 
     async with factory() as db:
         old_sess = (
-            await db.execute(select(models.UserSession).where(models.UserSession.token_hash == sha256_hex(sess_token_1)))
+            await db.execute(
+                select(models.UserSession).where(
+                    models.UserSession.token_hash == sha256_hex(sess_token_1)
+                )
+            )
         ).scalar_one()
         assert old_sess.revoked_at is not None
 
@@ -326,7 +341,9 @@ async def test_full_auth_lifecycle_csrf_rotation_uniformity(app_and_client):
     reset_token = generate_opaque_token(32)
     async with factory() as db:
         user = (
-            await db.execute(select(models.User).where(models.User.email_normalized == "alice@external.example"))
+            await db.execute(
+                select(models.User).where(models.User.email_normalized == "alice@external.example")
+            )
         ).scalar_one()
         user.reset_token_hash = sha256_hex(reset_token)
         user.reset_expires_at = datetime.now(UTC) + timedelta(minutes=15)
@@ -364,7 +381,10 @@ def test_alembic_rls_migration_forces_rls_on_every_tenant_table():
     stmts = migration.build_postgres_rls_statements()
     joined = "\n".join(stmts)
 
-    assert "CREATE ROLE mailforge_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS" in joined
+    assert (
+        "CREATE ROLE mailforge_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+        in joined
+    )
     for table in models.TENANT_RLS_TABLES:
         assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;" in joined
         assert f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY;" in joined

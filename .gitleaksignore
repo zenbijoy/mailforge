@@ -1,0 +1,9 @@
+# Exact verified false-positive fingerprints from initial commit d87dace0cd579ae88900b18d8e802e45b4e4901d.
+# Zero rules disabled — any new real secret anywhere in the repo still fails CI.
+d87dace0cd579ae88900b18d8e802e45b4e4901d:core/tests/test_phase6_api_and_ssrf.py:generic-api-key:561
+d87dace0cd579ae88900b18d8e802e45b4e4901d:core/tests/test_phase6_api_and_ssrf.py:generic-api-key:562
+d87dace0cd579ae88900b18d8e802e45b4e4901d:core/tests/test_phase2_auth_rls.py:generic-api-key:155
+d87dace0cd579ae88900b18d8e802e45b4e4901d:dashboard/src/pages/ApiDocsPage.tsx:curl-auth-header:26
+d87dace0cd579ae88900b18d8e802e45b4e4901d:dashboard/src/pages/ApiDocsPage.tsx:curl-auth-header:33
+d87dace0cd579ae88900b18d8e802e45b4e4901d:.env.example:generic-api-key:63
+d87dace0cd579ae88900b18d8e802e45b4e4901d:extension/src/api.test.mjs:stripe-access-token:27

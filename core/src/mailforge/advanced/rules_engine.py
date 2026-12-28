@@ -20,9 +20,9 @@ class SenderRuleSpec:
     """Declarative sender rule attached to an alias."""
 
     rule_id: str
-    list_type: str       # "allow" | "block"
-    match_field: str     # "sender_email" | "sender_domain" | "subject"
-    match_type: str      # "exact" | "domain" | "subdomain" | "contains" | "glob"
+    list_type: str  # "allow" | "block"
+    match_field: str  # "sender_email" | "sender_domain" | "subject"
+    match_type: str  # "exact" | "domain" | "subdomain" | "contains" | "glob"
     pattern: str
     action: str = "spam"  # "archive" | "spam" | "notify" | "webhook"
     enabled: bool = True

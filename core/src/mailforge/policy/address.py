@@ -19,9 +19,9 @@ MAX_LOCAL_PART_LENGTH = 64
 MAX_EMAIL_LENGTH = 254
 MIN_RANDOM_BYTES = 5  # 40 bits CSPRNG entropy minimum
 
-MIN_TEMP_TTL_SECONDS = 300        # 5 minutes
+MIN_TEMP_TTL_SECONDS = 300  # 5 minutes
 DEFAULT_TEMP_TTL_SECONDS = 86400  # 24 hours
-MAX_TEMP_TTL_SECONDS = 604800     # 7 days
+MAX_TEMP_TTL_SECONDS = 604800  # 7 days
 
 _LOCAL_PART_RE = re.compile(r"^[a-z0-9._+-]+$")
 _BASE_LOCAL_RE = re.compile(r"^[a-z0-9._-]+$")
@@ -99,11 +99,7 @@ def normalize_email_address(
         base_local_part = local_part
         tag = None
 
-    if (
-        base_local_part.startswith(".")
-        or base_local_part.endswith(".")
-        or ".." in base_local_part
-    ):
+    if base_local_part.startswith(".") or base_local_part.endswith(".") or ".." in base_local_part:
         raise AddressPolicyError("Local-part has invalid dot placement")
 
     domain = _validate_domain(raw_domain)

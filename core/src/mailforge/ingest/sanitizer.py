@@ -10,16 +10,67 @@ from html.parser import HTMLParser
 import nh3
 
 ALLOWED_TAGS: set[str] = {
-    "a", "abbr", "b", "blockquote", "br", "caption", "code", "col", "colgroup",
-    "dd", "del", "div", "dl", "dt", "em", "h1", "h2", "h3", "h4", "h5", "h6",
-    "hr", "i", "img", "ins", "li", "ol", "p", "pre", "q", "s", "small", "span",
-    "strong", "sub", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr",
-    "u", "ul",
+    "a",
+    "abbr",
+    "b",
+    "blockquote",
+    "br",
+    "caption",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "del",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "img",
+    "ins",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "q",
+    "s",
+    "small",
+    "span",
+    "strong",
+    "sub",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "u",
+    "ul",
 }
 
 CLEAN_CONTENT_TAGS: set[str] = {
-    "script", "style", "svg", "math", "iframe", "object", "embed",
-    "noscript", "head", "title", "template", "textarea", "select",
+    "script",
+    "style",
+    "svg",
+    "math",
+    "iframe",
+    "object",
+    "embed",
+    "noscript",
+    "head",
+    "title",
+    "template",
+    "textarea",
+    "select",
 }
 
 ALLOWED_ATTRIBUTES: dict[str, set[str]] = {
@@ -97,8 +148,7 @@ class _RemoteImageBlocker(HTMLParser):
                     new_attrs.append((k, v))
 
         rendered = "".join(
-            f' {html.escape(k, quote=True)}="{html.escape(v, quote=True)}"'
-            for k, v in new_attrs
+            f' {html.escape(k, quote=True)}="{html.escape(v, quote=True)}"' for k, v in new_attrs
         )
         end = " />" if self_closing else ">"
         self.parts.append(f"<img{rendered}{end}")

@@ -8,13 +8,44 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-TRACKING_PARAM_EXACT = frozenset({
-    "fbclid", "gclid", "gclsrc", "dclid", "msclkid", "yclid", "twclid",
-    "ttclid", "li_fat_id", "mc_cid", "mc_eid", "igshid", "igsh", "ref_src",
-    "ref_url", "mkt_tok", "vero_id", "vero_conv", "hsenc", "hsmi", "_hsenc",
-    "_hsmi", "oly_anon_id", "oly_enc_id", "rb_clickid", "s_kwcid", "wickedid",
-    "spm", "si", "wt_mc", "pk_campaign", "pk_kwd", "pk_source", "pk_medium",
-})
+TRACKING_PARAM_EXACT = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "gclsrc",
+        "dclid",
+        "msclkid",
+        "yclid",
+        "twclid",
+        "ttclid",
+        "li_fat_id",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "igsh",
+        "ref_src",
+        "ref_url",
+        "mkt_tok",
+        "vero_id",
+        "vero_conv",
+        "hsenc",
+        "hsmi",
+        "_hsenc",
+        "_hsmi",
+        "oly_anon_id",
+        "oly_enc_id",
+        "rb_clickid",
+        "s_kwcid",
+        "wickedid",
+        "spm",
+        "si",
+        "wt_mc",
+        "pk_campaign",
+        "pk_kwd",
+        "pk_source",
+        "pk_medium",
+    }
+)
 
 TRACKING_PARAM_PREFIXES = ("utm_", "mc_", "ga_", "hsa_", "mtm_")
 

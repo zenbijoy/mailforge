@@ -176,8 +176,7 @@ def verify_domain_dns(
     spf_ok = any(v.startswith("v=spf1") for v in root_txt)
 
     dkim_txt = [
-        v.lower()
-        for v in _safe_query(resolver, f"{dkim_selector}._domainkey.{domain}", "TXT")
+        v.lower() for v in _safe_query(resolver, f"{dkim_selector}._domainkey.{domain}", "TXT")
     ]
     dkim_ok = any("v=dkim1" in v for v in dkim_txt)
 

@@ -224,9 +224,7 @@ def create_passkey_registration_options(
         user_name=user_name,
     )
     return dict(
-        mod.options_to_json(options)
-        if isinstance(options, dict)
-        else {"options": str(options)}
+        mod.options_to_json(options) if isinstance(options, dict) else {"options": str(options)}
     )
 
 

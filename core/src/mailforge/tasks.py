@@ -46,14 +46,18 @@ async def purge_expired_temp_inboxes(
     """Tombstone and purge messages for expired temporary inboxes (Rule 4)."""
     ref = now or datetime.now(UTC)
     aliases = (
-        await db.execute(
-            select(EmailAlias).where(
-                EmailAlias.kind == "temporary",
-                EmailAlias.status == "active",
-                EmailAlias.expires_at.is_not(None),
+        (
+            await db.execute(
+                select(EmailAlias).where(
+                    EmailAlias.kind == "temporary",
+                    EmailAlias.status == "active",
+                    EmailAlias.expires_at.is_not(None),
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
     expired = [
         alias
@@ -130,24 +134,32 @@ async def dispatch_pending_outbox(
     """Publish pending OutboxEvents into WebhookDelivery rows and attempt delivery."""
     ref = now or datetime.now(UTC)
     events = (
-        await db.execute(
-            select(OutboxEvent)
-            .where(OutboxEvent.status == "pending")
-            .order_by(OutboxEvent.created_at.asc())
-            .limit(100)
+        (
+            await db.execute(
+                select(OutboxEvent)
+                .where(OutboxEvent.status == "pending")
+                .order_by(OutboxEvent.created_at.asc())
+                .limit(100)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
     dispatched = 0
     for event in events:
         hooks = (
-            await db.execute(
-                select(Webhook).where(
-                    Webhook.user_id == event.user_id,
-                    Webhook.enabled.is_(True),
+            (
+                await db.execute(
+                    select(Webhook).where(
+                        Webhook.user_id == event.user_id,
+                        Webhook.enabled.is_(True),
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
         matching = [
             h
@@ -211,10 +223,14 @@ async def dispatch_pending_outbox(
     # Auto-disable hooks exceeding dead-letter threshold.
     dead_counts: dict[Any, int] = {}
     dead_rows = (
-        await db.execute(
-            select(WebhookDelivery.webhook_id).where(WebhookDelivery.status == "dead_letter")
+        (
+            await db.execute(
+                select(WebhookDelivery.webhook_id).where(WebhookDelivery.status == "dead_letter")
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for hook_id in dead_rows:
         dead_counts[hook_id] = dead_counts.get(hook_id, 0) + 1
     for hook_id, count in dead_counts.items():

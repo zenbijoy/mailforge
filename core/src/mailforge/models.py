@@ -639,9 +639,7 @@ class MfaRecoveryCode(Base, TimestampMixin):
     code_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    __table_args__ = (
-        UniqueConstraint("user_id", "code_hash", name="mfa_recovery_user_hash"),
-    )
+    __table_args__ = (UniqueConstraint("user_id", "code_hash", name="mfa_recovery_user_hash"),)
 
 
 # 26. PushSubscription (opt-in Web Push endpoints, metadata-only default)
