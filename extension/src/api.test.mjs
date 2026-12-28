@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  buildCreateAliasPayload,
+  buildCreateTempInboxPayload,
+  createRandomAlias,
+  createTempInbox24h,
+  extractSafeHostname,
+  parseProblemError,
+  validateApiKey,
+  validateBaseUrl,
+} from './api.ts'
+
+test('validateBaseUrl allows HTTPS and localhost HTTP only, rejects credentials and insecure hosts', () => {
+  assert.equal(validateBaseUrl('https://api.mailforge.example/'), 'https://api.mailforge.example')
+  assert.equal(validateBaseUrl('http://localhost:8000/'), 'http://localhost:8000')
+  assert.equal(validateBaseUrl('http://127.0.0.1:8000'), 'http://127.0.0.1:8000')
+
+  assert.throws(() => validateBaseUrl('http://api.mailforge.example'), /HTTPS/i)
+  assert.throws(() => validateBaseUrl('https://user:pass@api.mailforge.example'), /credentials/i)
+  assert.throws(() => validateBaseUrl('javascript:alert(1)'), /HTTPS/i)
+  assert.throws(() => validateBaseUrl(''), /required/i)
+})
+
+test('validateApiKey enforces mf_live_ prefix', () => {
+  assert.equal(validateApiKey('  mf_live_1234567890abcdef  '), 'mf_live_1234567890abcdef')
+  assert.throws(() => validateApiKey('sk_test_1234567890abcdef'), /mf_live_/i)
+  assert.throws(() => validateApiKey('mf_live_short'), /mf_live_/i)
+})
+
+test('extractSafeHostname keeps hostname only and drops paths/queries/internal schemes', () => {
+  assert.equal(
+    extractSafeHostname('https://Accounts.Example.com/login?token=secret#frag'),
+    'accounts.example.com',
+  )
+  assert.equal(extractSafeHostname('http://localhost:3000/signup'), 'localhost')
+  assert.equal(extractSafeHostname('chrome://extensions'), undefined)
+  assert.equal(extractSafeHostname('about:blank'), undefined)
+  assert.equal(extractSafeHostname(null), undefined)
+})
+
+test('buildCreateAliasPayload and buildCreateTempInboxPayload match OpenAPI contract', () => {
+  assert.deepEqual(buildCreateAliasPayload({ notes: 'example.com' }), { notes: 'example.com' })
+  assert.deepEqual(
+    buildCreateAliasPayload({ localPart: 'shop', notes: 'shop.example' }),
+    { local_part: 'shop', notes: 'shop.example' },
+  )
+  assert.deepEqual(buildCreateTempInboxPayload({ notes: 'example.com' }), {
+    ttl_seconds: 86_400,
+    notes: 'example.com',
+  })
+  assert.equal(buildCreateTempInboxPayload({ ttlSeconds: 60 }).ttl_seconds, 300)
+})
+
+test('createRandomAlias and createTempInbox24h send exact headers/payloads and redact errors', async () => {
+  const calls = []
+  const mockFetch = async (url, init) => {
+    calls.push({ url, init })
+    return new Response(
+      JSON.stringify({ id: 'id-1', address: 'abc12345@example.com' }),
+      { status: 201, headers: { 'content-type': 'application/json' } },
+    )
+  }
+
+  const config = {
+    baseUrl: 'https://api.mailforge.example',
+    apiKey: 'mf_live_supersecret123456',
+  }
+
+  const alias = await createRandomAlias({ config, hostname: 'github.com', fetchImpl: mockFetch })
+  assert.equal(alias.address, 'abc12345@example.com')
+  assert.equal(alias.kind, 'permanent')
+  assert.equal(calls[0].url, 'https://api.mailforge.example/api/v1/aliases')
+  assert.equal(calls[0].init.headers.Authorization, `Bearer ${config.apiKey}`)
+  assert.deepEqual(JSON.parse(calls[0].init.body), { notes: 'github.com' })
+  assert.ok(!('local_part' in JSON.parse(calls[0].init.body)))
+
+  const temp = await createTempInbox24h({ config, hostname: 'service.example', fetchImpl: mockFetch })
+  assert.equal(temp.kind, 'temporary')
+  assert.equal(calls[1].url, 'https://api.mailforge.example/api/v1/temporary-inboxes')
+  assert.deepEqual(JSON.parse(calls[1].init.body), { ttl_seconds: 86_400, notes: 'service.example' })
+
+  const failingFetch = async () =>
+    new Response(
+      JSON.stringify({ title: 'Unauthorized', detail: `Bad key ${config.apiKey}` }),
+      { status: 401, headers: { 'content-type': 'application/problem+json' } },
+    )
+
+  await assert.rejects(
+    () => createRandomAlias({ config, fetchImpl: failingFetch }),
+    (err) => {
+      assert.ok(!err.message.includes(config.apiKey), 'API key must be redacted from errors')
+      assert.ok(err.message.includes('[REDACTED]'))
+      return true
+    },
+  )
+})
+
+test('parseProblemError handles problem+json and plain HTTP fallback', () => {
+  assert.equal(
+    parseProblemError(
+      409,
+      'Conflict',
+      'application/problem+json',
+      JSON.stringify({ title: 'Conflict', detail: 'Address already exists' }),
+    ),
+    'Address already exists',
+  )
+  assert.equal(parseProblemError(502, 'Bad Gateway', 'text/plain', 'oops'), 'HTTP 502: Bad Gateway')
+})

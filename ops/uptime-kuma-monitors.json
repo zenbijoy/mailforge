@@ -1,0 +1,80 @@
+{
+  "version": "1.0",
+  "description": "External Uptime Kuma monitors for MailForge Core + Edge Buffer + 30-min Canary (replace placeholder domains before importing)",
+  "notification_policy": {
+    "free_tier_alert_percent": 70,
+    "signup_pause_percent": 85,
+    "max_retries": 3,
+    "retry_interval_seconds": 60
+  },
+  "monitors": [
+    {
+      "name": "MailForge API Liveness (/healthz)",
+      "type": "http",
+      "url": "https://app.yourdomain.example/healthz",
+      "method": "GET",
+      "interval": 60,
+      "retryInterval": 30,
+      "maxretries": 3,
+      "accepted_statuscodes": ["200"],
+      "timeout": 10,
+      "description": "Confirms Caddy + FastAPI liveness via Cloudflare"
+    },
+    {
+      "name": "MailForge API Readiness (/readyz)",
+      "type": "http",
+      "url": "https://app.yourdomain.example/readyz",
+      "method": "GET",
+      "interval": 120,
+      "retryInterval": 60,
+      "maxretries": 3,
+      "accepted_statuscodes": ["200"],
+      "timeout": 10,
+      "description": "Confirms PostgreSQL and Redis readiness"
+    },
+    {
+      "name": "MailForge Dashboard Static SPA",
+      "type": "http",
+      "url": "https://app.yourdomain.example/",
+      "method": "GET",
+      "interval": 180,
+      "retryInterval": 60,
+      "maxretries": 3,
+      "accepted_statuscodes": ["200"],
+      "timeout": 10,
+      "description": "Confirms static dashboard is reachable"
+    },
+    {
+      "name": "Edge Worker Pending Buffer (/health)",
+      "type": "keyword",
+      "url": "https://edge-buffer.yourdomain.example/health",
+      "keyword": "\"hmacAlert\":false",
+      "interval": 300,
+      "retryInterval": 60,
+      "maxretries": 2,
+      "accepted_statuscodes": ["200"],
+      "timeout": 10,
+      "description": "Alerts if Cloudflare Edge Worker reports HMAC 401 auth errors or goes unreachable"
+    },
+    {
+      "name": "30-min Real Mail Canary (Push Heartbeat)",
+      "type": "push",
+      "interval": 2100,
+      "retryInterval": 300,
+      "maxretries": 1,
+      "description": "TaskIQ canary sends 48 emails/day via Brevo (300/day free); pushes heartbeat on confirmed receipt within 5 minutes"
+    },
+    {
+      "name": "Security.txt Availability",
+      "type": "http",
+      "url": "https://app.yourdomain.example/.well-known/security.txt",
+      "method": "GET",
+      "interval": 3600,
+      "retryInterval": 300,
+      "maxretries": 2,
+      "accepted_statuscodes": ["200"],
+      "timeout": 10,
+      "description": "Ensures RFC 9116 disclosure contact remains live"
+    }
+  ]
+}

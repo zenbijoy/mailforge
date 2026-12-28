@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+    assertNotReservedLocalPart,
+    containsNonAscii,
+    isReservedLocalPart,
+    RESERVED_LOCAL_PARTS,
+} from "./reserved_names.ts";
+import {
+    buildTombstoneInsertSql,
+    buildTombstoneRecord,
+    evaluateInboundRecipient,
+    isDisabledOutboundRoute,
+    LITE_MAX_RAW_EMAIL_BYTES,
+    normalizeAddress,
+} from "./address_policy.ts";
+
+test("normalizeAddress handles case, whitespace, and +tag stripping", () => {
+    const result = normalizeAddress("  Alice+Shop@Example.COM  ");
+    assert.deepEqual(result, {
+        fullNormalized: "alice+shop@example.com",
+        addressNormalized: "alice@example.com",
+        localPart: "alice+shop",
+        baseLocalPart: "alice",
+        domain: "example.com",
+    });
+});
+
+test("normalizeAddress rejects non-ASCII, missing/multiple @, empty base local-part, and bad domain", () => {
+    assert.equal(normalizeAddress("аdmin@example.com"), null); // Cyrillic 'а'
+    assert.equal(normalizeAddress("alice@exаmple.com"), null);
+    assert.equal(normalizeAddress("no-at-sign"), null);
+    assert.equal(normalizeAddress("a@b@example.com"), null);
+    assert.equal(normalizeAddress("+tag@example.com"), null);
+    assert.equal(normalizeAddress("alice@example..com"), null);
+    assert.equal(normalizeAddress("alice@.example.com"), null);
+    assert.equal(normalizeAddress("alice!bad@example.com"), null);
+    assert.equal(normalizeAddress(""), null);
+});
+
+test("reserved names block all role, system, RFC, product, and brand names", () => {
+    for (const name of RESERVED_LOCAL_PARTS) {
+        assert.equal(isReservedLocalPart(name), true, `Expected ${name} to be reserved`);
+    }
+    for (const brand of ["bkash", "bracbank", "dutchbangla", "nagad", "rocket", "upay", "mailforge", "google", "openai", "paypal"]) {
+        assert.equal(isReservedLocalPart(brand), true, `Expected brand ${brand} to be reserved`);
+    }
+});
+
+test("reserved names block uppercase, whitespace, +tag, folded separator, non-ASCII, and prefixed bypasses", () => {
+    for (const variant of [
+        "ADMIN",
+        "  Admin  ",
+        "postmaster+test",
+        "no_reply",
+        "do.not.reply",
+        "mail.forge",
+        "mail-forge",
+        "g.o.o.g.l.e",
+        "p.o.s.t.m.a.s.t.e.r",
+        "аdmin", // Cyrillic 'а'
+        "ad" + "min", // prefix concatenation bypass
+        "mail" + "forge",
+    ]) {
+        assert.equal(isReservedLocalPart(variant), true, `Expected variant '${variant}' to be blocked`);
+        assert.throws(() => assertNotReservedLocalPart(variant));
+    }
+    assert.equal(containsNonAscii("аdmin"), true);
+    assert.equal(containsNonAscii("alice99"), false);
+    assert.equal(isReservedLocalPart("mf8k2x9q"), false);
+    assert.equal(isReservedLocalPart("alice99"), false);
+    assert.doesNotThrow(() => assertNotReservedLocalPart("alice99"));
+});
+
+test("buildTombstoneRecord and buildTombstoneInsertSql normalize canonically and never delete tombstones", () => {
+    const rec = buildTombstoneRecord("Alice+Old@Example.COM", 42, "expired");
+    assert.deepEqual(rec, {
+        addressNormalized: "alice@example.com",
+        localPart: "alice",
+        domain: "example.com",
+        sourceAddressId: "42",
+        reason: "expired",
+    });
+    assert.equal(buildTombstoneRecord("аdmin@example.com", 1, "deleted"), null);
+
+    const sql = buildTombstoneInsertSql("id = ?");
+    assert.match(sql, /^INSERT OR IGNORE INTO address_tombstone/i);
+    assert.doesNotMatch(sql, /DELETE\s+FROM\s+address_tombstone/i);
+    // reason placeholder appears in SELECT before WHERE condition placeholder
+    assert.ok(sql.indexOf("CAST(id AS TEXT), ?") < sql.indexOf("WHERE id = ?"));
+});
+
+test("isDisabledOutboundRoute blocks every Rule 2 outbound route and allows receive-only routes", () => {
+    const blocked = [
+        "/api/send_mail",
+        "/external/api/send_mail",
+        "/api/request_send_mail_access",
+        "/api/send_balance",
+        "/api/sendbox",
+        "/api/sendbox/123",
+        "/api/auto_reply",
+        "/user_api/address/42/send_mail",
+        "/user_api/address/42/request_send_mail_access",
+        "/user_api/sendbox",
+        "/user_api/sendbox/99",
+        "/admin/send_mail",
+        "/admin/send_mail_by_binding",
+        "/admin/sendbox",
+        "/admin/sendbox/7",
+    ];
+    for (const path of blocked) {
+        assert.equal(isDisabledOutboundRoute(path), true, `Expected ${path} to be blocked`);
+    }
+
+    const allowed = [
+        "/health_check",
+        "/open_api/settings",
+        "/api/mails",
+        "/api/mail/123",
+        "/api/new_address",
+        "/api/delete_address",
+        "/admin/address",
+        "/admin/mails",
+        "/user_api/mails",
+    ];
+    for (const path of allowed) {
+        assert.equal(isDisabledOutboundRoute(path), false, `Expected ${path} to remain allowed`);
+    }
+});
+
+test("evaluateInboundRecipient enforces 1.5 MB cap, normalization, tombstones, unknown rejection, and fail-closed errors", async () => {
+    const oversize = await evaluateInboundRecipient(
+        "alice@example.com",
+        LITE_MAX_RAW_EMAIL_BYTES + 1,
+        {
+            isTombstoned: async () => false,
+            findActiveAddressId: async () => 1,
+        },
+    );
+    assert.equal(oversize.allowed, false);
+    assert.equal(oversize.reason, "Message too large");
+
+    const invalid = await evaluateInboundRecipient(
+        "аdmin@example.com",
+        1024,
+        {
+            isTombstoned: async () => false,
+            findActiveAddressId: async () => 1,
+        },
+    );
+    assert.equal(invalid.allowed, false);
+
+    const tombstoned = await evaluateInboundRecipient(
+        "Deleted+Tag@Example.COM",
+        1024,
+        {
+            isTombstoned: async (addr) => addr === "deleted@example.com",
+            findActiveAddressId: async () => 99,
+        },
+    );
+    assert.equal(tombstoned.allowed, false);
+
+    const unknown = await evaluateInboundRecipient(
+        "nobody-here@example.com",
+        1024,
+        {
+            isTombstoned: async () => false,
+            findActiveAddressId: async () => null,
+        },
+    );
+    assert.equal(unknown.allowed, false);
+
+    const dbError = await evaluateInboundRecipient(
+        "alice@example.com",
+        1024,
+        {
+            isTombstoned: async () => { throw new Error("D1 unavailable"); },
+            findActiveAddressId: async () => 1,
+        },
+    );
+    assert.equal(dbError.allowed, false);
+
+    const ok = await evaluateInboundRecipient(
+        "Alice+OTP@Example.COM",
+        LITE_MAX_RAW_EMAIL_BYTES,
+        {
+            isTombstoned: async (addr) => {
+                assert.equal(addr, "alice@example.com");
+                return false;
+            },
+            findActiveAddressId: async (norm) => {
+                assert.equal(norm.addressNormalized, "alice@example.com");
+                assert.equal(norm.fullNormalized, "alice+otp@example.com");
+                return 7;
+            },
+        },
+    );
+    assert.equal(ok.allowed, true);
+    if (ok.allowed) {
+        assert.equal(ok.addressId, 7);
+    }
+});

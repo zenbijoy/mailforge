@@ -1,0 +1,150 @@
+name: MailForge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  core-python:
+    name: Core (ruff, pytest, Alembic + live Postgres 16 RLS)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: mailforge_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_only_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mailforge_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      MF_APP_ENV: test
+      MF_TEST_POSTGRES_URL: postgresql+asyncpg://postgres:ci_test_only_password@127.0.0.1:5432/mailforge_test
+      MF_DATABASE_URL: postgresql+asyncpg://postgres:ci_test_only_password@127.0.0.1:5432/mailforge_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv python install 3.13
+      - run: uv sync --extra dev
+      - name: Ruff format check
+        run: uv run ruff format --check src tests
+      - name: Ruff lint
+        run: uv run ruff check src tests
+      - name: Alembic upgrade head (PostgreSQL 16)
+        run: uv run alembic -c alembic.ini upgrade head
+      - name: Pytest suite (incl. live Postgres FORCE RLS test)
+        run: uv run pytest -v
+
+  edge-worker:
+    name: Edge Worker tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: edge-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test src/worker.test.mjs
+
+  lite-hardened:
+    name: Lite Worker & Frontend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.10.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Lite Worker lint & unit tests
+        working-directory: lite/worker
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm lint
+          node --test src/email/junk_mail_policy.test.mjs src/utils/address_policy.test.mjs
+      - name: Lite Frontend tests, typecheck & build
+        working-directory: lite/frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+          pnpm typecheck
+          pnpm build
+
+  dashboard:
+    name: Dashboard SPA (test, typecheck, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.10.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pnpm install --frozen-lockfile || pnpm install
+      - run: pnpm test
+      - run: pnpm typecheck
+      - run: pnpm build
+
+  devx-clients:
+    name: SDKs, CLI & MCP tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Python SDK, CLI & MCP tests
+        run: |
+          PYTHONPATH=sdk/python:cli/src:mcp/src uv run --with pytest --with httpx --with fastmcp python -m pytest sdk/python/tests cli/tests mcp/tests -v
+      - name: TypeScript SDK tests
+        working-directory: sdk/typescript
+        run: node --test src/index.test.mjs
+
+  secret-scan-gitleaks:
+    name: Secret scan (gitleaks CLI, MIT)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks binary (MIT open-source CLI)
+        run: |
+          GITLEAKS_VERSION="8.24.0"
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+          /tmp/gitleaks detect --source . --no-banner --redact --verbose
+
+  vuln-scan-trivy:
+    name: Vulnerability scan (trivy fs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"

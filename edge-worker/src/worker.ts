@@ -1,0 +1,424 @@
+import { buildIdempotencyKey, buildIngestHeaders, sha256Hex, signIngestRequest } from "./signer.ts";
+
+export const DEFAULT_MAX_MESSAGE_BYTES = 1_500_000; // D1 buffer safe cap (< 2 MB row limit)
+export const DEFAULT_INGEST_TIMEOUT_MS = 10_000;
+export const DEFAULT_MAX_ATTEMPTS = 10;
+export const DEFAULT_SWEEPER_BATCH_SIZE = 25;
+export const HMAC_ALERT_KEY = "hmac_auth_error";
+
+export type PendingStatus = "pending" | "retrying" | "dead_letter" | "auth_error";
+
+export interface D1StatementLike {
+    bind(...values: unknown[]): D1StatementLike;
+    first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+    all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+    run(): Promise<{ success: boolean; meta?: { changes?: number } }>;
+}
+
+export interface D1DatabaseLike {
+    prepare(query: string): D1StatementLike;
+}
+
+export interface EmailMessageLike {
+    from: string;
+    to: string;
+    rawSize?: number;
+    raw: ReadableStream<Uint8Array>;
+    setReject(reason: string): void;
+}
+
+export interface EdgeWorkerEnv {
+    CORE_INGEST_URL: string;
+    INGEST_HMAC_SECRET: string;
+    PENDING_DB: D1DatabaseLike;
+    MAX_MESSAGE_BYTES?: string | number;
+    INGEST_TIMEOUT_MS?: string | number;
+    INGEST_MAX_ATTEMPTS?: string | number;
+    SWEEPER_BATCH_SIZE?: string | number;
+    ENABLE_R2_BUFFER?: string;
+}
+
+export interface RuntimeDeps {
+    fetchImpl?: typeof fetch;
+    nowSeconds?: () => number;
+}
+
+interface PendingRow {
+    id: number;
+    idempotency_key: string;
+    recipient: string;
+    sender: string;
+    body_sha256: string;
+    size_bytes: number;
+    raw_eml: Uint8Array | ArrayBuffer;
+    attempts: number;
+    next_retry_at: number;
+    status: PendingStatus;
+    error_code: string | null;
+}
+
+const parsePositiveInt = (value: string | number | undefined, fallback: number): number => {
+    const parsed = typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback;
+};
+
+export const computeBackoffSeconds = (attempts: number): number => {
+    const exp = Math.max(0, attempts - 1);
+    return Math.min(60 * (2 ** exp), 3600);
+};
+
+const readStreamBytes = async (stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array | null> => {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            total += value.byteLength;
+            if (total > maxBytes) {
+                await reader.cancel().catch(() => undefined);
+                return null;
+            }
+            chunks.push(value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return merged;
+};
+
+const toUint8Array = (raw: Uint8Array | ArrayBuffer): Uint8Array => {
+    return raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+};
+
+const buildIngestUrl = (baseUrl: string): string => {
+    return `${baseUrl.replace(/\/+$/, "")}/internal/v1/ingest`;
+};
+
+const setAlert = async (db: D1DatabaseLike, key: string, value: string, nowSec: number): Promise<void> => {
+    await db.prepare(
+        `INSERT INTO worker_alerts (key, value, updated_at) VALUES (?, ?, ?) `
+        + `ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).bind(key, value, nowSec).run();
+};
+
+const clearAlert = async (db: D1DatabaseLike, key: string): Promise<void> => {
+    await db.prepare(`DELETE FROM worker_alerts WHERE key = ?`).bind(key).run();
+};
+
+const bufferInbound = async (
+    db: D1DatabaseLike,
+    {
+        recipient,
+        sender,
+        bodySha256,
+        body,
+        status,
+        errorCode,
+        nowSec,
+        retryDelaySec,
+    }: {
+        recipient: string;
+        sender: string;
+        bodySha256: string;
+        body: Uint8Array;
+        status: PendingStatus;
+        errorCode: string;
+        nowSec: number;
+        retryDelaySec: number;
+    },
+): Promise<boolean> => {
+    const idempotencyKey = buildIdempotencyKey(recipient, bodySha256);
+    const result = await db.prepare(
+        `INSERT OR IGNORE INTO pending_inbound `
+        + `(idempotency_key, recipient, sender, body_sha256, size_bytes, raw_eml, attempts, next_retry_at, status, error_code, created_at, updated_at) `
+        + `VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+        idempotencyKey,
+        recipient,
+        sender,
+        bodySha256,
+        body.byteLength,
+        body,
+        0,
+        nowSec + retryDelaySec,
+        status,
+        errorCode,
+        nowSec,
+        nowSec,
+    ).run();
+    return result.success;
+};
+
+const postToCoreIngest = async ({
+    env,
+    recipient,
+    sender,
+    body,
+    bodySha256,
+    nowSec,
+    fetchImpl,
+}: {
+    env: EdgeWorkerEnv;
+    recipient: string;
+    sender: string;
+    body: Uint8Array;
+    bodySha256?: string;
+    nowSec: number;
+    fetchImpl: typeof fetch;
+}): Promise<{ ok: true; status: number; bodySha256: string } | { ok: false; status: number | null; errorCode: string; bodySha256: string }> => {
+    const digest = bodySha256 ?? await sha256Hex(body);
+    const timeoutMs = parsePositiveInt(env.INGEST_TIMEOUT_MS, DEFAULT_INGEST_TIMEOUT_MS);
+    const signed = await signIngestRequest({
+        secret: env.INGEST_HMAC_SECRET,
+        timestamp: nowSec,
+        recipient,
+        sender,
+        body,
+        bodySha256: digest,
+    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetchImpl(buildIngestUrl(env.CORE_INGEST_URL), {
+            method: "POST",
+            headers: buildIngestHeaders({
+                recipient,
+                sender,
+                timestamp: nowSec,
+                signature: signed.signature,
+            }),
+            body: body as unknown as BodyInit,
+            signal: controller.signal,
+        });
+        if (res.status === 200 || res.status === 202) {
+            return { ok: true, status: res.status, bodySha256: digest };
+        }
+        return { ok: false, status: res.status, errorCode: `HTTP_${res.status}`, bodySha256: digest };
+    } catch (error) {
+        const isAbort = error instanceof Error && error.name === "AbortError";
+        return {
+            ok: false,
+            status: null,
+            errorCode: isAbort ? "TIMEOUT" : "NETWORK_ERROR",
+            bodySha256: digest,
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+};
+
+const REJECT_REASONS: Record<number, string> = {
+    404: "Recipient address does not exist",
+    413: "Message exceeds size limit",
+    429: "Recipient rate limit exceeded",
+    507: "Recipient mailbox quota exceeded",
+};
+
+export const handleEmail = async (
+    message: EmailMessageLike,
+    env: EdgeWorkerEnv,
+    deps: RuntimeDeps = {},
+): Promise<{ action: "accepted" | "rejected" | "buffered"; status?: number; errorCode?: string }> => {
+    const maxBytes = parsePositiveInt(env.MAX_MESSAGE_BYTES, DEFAULT_MAX_MESSAGE_BYTES);
+    if (typeof message.rawSize === "number" && message.rawSize > maxBytes) {
+        message.setReject("Message exceeds size limit");
+        return { action: "rejected", status: 413, errorCode: "SIZE_CAP" };
+    }
+
+    const body = await readStreamBytes(message.raw, maxBytes);
+    if (body === null) {
+        message.setReject("Message exceeds size limit");
+        return { action: "rejected", status: 413, errorCode: "SIZE_CAP" };
+    }
+
+    const nowSec = (deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000)))();
+    const fetchImpl = deps.fetchImpl ?? fetch;
+    const recipient = message.to.trim();
+    const sender = message.from.trim();
+    const digest = await sha256Hex(body);
+
+    const outcome = await postToCoreIngest({
+        env,
+        recipient,
+        sender,
+        body,
+        bodySha256: digest,
+        nowSec,
+        fetchImpl,
+    });
+
+    if (outcome.ok) {
+        return { action: "accepted", status: outcome.status };
+    }
+
+    if (outcome.status !== null && outcome.status in REJECT_REASONS) {
+        message.setReject(REJECT_REASONS[outcome.status]);
+        return { action: "rejected", status: outcome.status, errorCode: outcome.errorCode };
+    }
+
+    if (outcome.status === 401) {
+        await setAlert(env.PENDING_DB, HMAC_ALERT_KEY, "invalid_or_stale_signature", nowSec);
+        await bufferInbound(env.PENDING_DB, {
+            recipient,
+            sender,
+            bodySha256: digest,
+            body,
+            status: "auth_error",
+            errorCode: "HTTP_401",
+            nowSec,
+            retryDelaySec: 300,
+        });
+        return { action: "buffered", status: 401, errorCode: "HTTP_401" };
+    }
+
+    // Timeout, network error, 5xx, or unexpected status -> buffer in D1 (never drop silently).
+    await bufferInbound(env.PENDING_DB, {
+        recipient,
+        sender,
+        bodySha256: digest,
+        body,
+        status: "pending",
+        errorCode: outcome.errorCode,
+        nowSec,
+        retryDelaySec: 60,
+    });
+    return { action: "buffered", status: outcome.status ?? undefined, errorCode: outcome.errorCode };
+};
+
+export const handleScheduled = async (
+    env: EdgeWorkerEnv,
+    deps: RuntimeDeps = {},
+): Promise<{ processed: number; delivered: number; retried: number; deadLettered: number; authErrors: number }> => {
+    const nowSec = (deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000)))();
+    const fetchImpl = deps.fetchImpl ?? fetch;
+    const maxAttempts = parsePositiveInt(env.INGEST_MAX_ATTEMPTS, DEFAULT_MAX_ATTEMPTS);
+    const batchSize = parsePositiveInt(env.SWEEPER_BATCH_SIZE, DEFAULT_SWEEPER_BATCH_SIZE);
+
+    const { results } = await env.PENDING_DB.prepare(
+        `SELECT id, idempotency_key, recipient, sender, body_sha256, size_bytes, raw_eml, attempts, next_retry_at, status, error_code `
+        + `FROM pending_inbound `
+        + `WHERE status IN ('pending', 'retrying') AND next_retry_at <= ? `
+        + `ORDER BY next_retry_at, id LIMIT ?`
+    ).bind(nowSec, batchSize).all<PendingRow>();
+
+    const stats = {
+        processed: 0,
+        delivered: 0,
+        retried: 0,
+        deadLettered: 0,
+        authErrors: 0,
+    };
+
+    for (const row of results || []) {
+        stats.processed += 1;
+        const body = toUint8Array(row.raw_eml);
+        const outcome = await postToCoreIngest({
+            env,
+            recipient: row.recipient,
+            sender: row.sender,
+            body,
+            bodySha256: row.body_sha256,
+            nowSec,
+            fetchImpl,
+        });
+
+        if (outcome.ok) {
+            await env.PENDING_DB.prepare(`DELETE FROM pending_inbound WHERE id = ?`).bind(row.id).run();
+            await clearAlert(env.PENDING_DB, HMAC_ALERT_KEY);
+            stats.delivered += 1;
+            continue;
+        }
+
+        const nextAttempts = row.attempts + 1;
+        if (outcome.status !== null && outcome.status in REJECT_REASONS) {
+            await env.PENDING_DB.prepare(
+                `UPDATE pending_inbound SET attempts = ?, status = 'dead_letter', error_code = ?, updated_at = ? WHERE id = ?`
+            ).bind(nextAttempts, outcome.errorCode, nowSec, row.id).run();
+            stats.deadLettered += 1;
+            continue;
+        }
+
+        if (outcome.status === 401) {
+            await setAlert(env.PENDING_DB, HMAC_ALERT_KEY, "invalid_or_stale_signature", nowSec);
+            await env.PENDING_DB.prepare(
+                `UPDATE pending_inbound SET attempts = ?, status = 'auth_error', error_code = 'HTTP_401', next_retry_at = ?, updated_at = ? WHERE id = ?`
+            ).bind(nextAttempts, nowSec + computeBackoffSeconds(nextAttempts), nowSec, row.id).run();
+            stats.authErrors += 1;
+            continue;
+        }
+
+        if (nextAttempts >= maxAttempts) {
+            await env.PENDING_DB.prepare(
+                `UPDATE pending_inbound SET attempts = ?, status = 'dead_letter', error_code = ?, updated_at = ? WHERE id = ?`
+            ).bind(nextAttempts, outcome.errorCode, nowSec, row.id).run();
+            stats.deadLettered += 1;
+            continue;
+        }
+
+        await env.PENDING_DB.prepare(
+            `UPDATE pending_inbound SET attempts = ?, status = 'retrying', error_code = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(nextAttempts, outcome.errorCode, nowSec + computeBackoffSeconds(nextAttempts), nowSec, row.id).run();
+        stats.retried += 1;
+    }
+
+    return stats;
+};
+
+export const handleFetch = async (request: Request, env: EdgeWorkerEnv): Promise<Response> => {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/health") {
+        const countByStatus = async (status: PendingStatus): Promise<number> => {
+            const row = await env.PENDING_DB.prepare(
+                `SELECT COUNT(*) AS count FROM pending_inbound WHERE status = ?`
+            ).bind(status).first<{ count: number }>();
+            return Number(row?.count ?? 0);
+        };
+        const [pending, retrying, authError, deadLetter, alertRow] = await Promise.all([
+            countByStatus("pending"),
+            countByStatus("retrying"),
+            countByStatus("auth_error"),
+            countByStatus("dead_letter"),
+            env.PENDING_DB.prepare(
+                `SELECT value FROM worker_alerts WHERE key = ?`
+            ).bind(HMAC_ALERT_KEY).first<{ value: string }>(),
+        ]);
+        return new Response(
+            JSON.stringify({
+                status: "ok",
+                buffer: {
+                    pending,
+                    retrying,
+                    authError,
+                    deadLetter,
+                },
+                hmacAlert: Boolean(alertRow),
+            }),
+            {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+            },
+        );
+    }
+    return new Response("Not Found", { status: 404 });
+};
+
+export default {
+    async email(message: EmailMessageLike, env: EdgeWorkerEnv): Promise<void> {
+        await handleEmail(message, env);
+    },
+    async scheduled(_event: unknown, env: EdgeWorkerEnv): Promise<void> {
+        await handleScheduled(env);
+    },
+    async fetch(request: Request, env: EdgeWorkerEnv): Promise<Response> {
+        return await handleFetch(request, env);
+    },
+};

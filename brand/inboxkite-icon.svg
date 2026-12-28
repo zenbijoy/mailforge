@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" role="img" aria-label="InboxKite Logo">
+  <defs>
+    <linearGradient id="ik-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="ik-grad" x1="22" y1="20" x2="106" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <linearGradient id="ik-wing" x1="64" y1="20" x2="106" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#ik-bg)"/>
+  <!-- Outer kite-envelope diamond -->
+  <path d="M64 18L108 58L64 104L20 58L64 18Z" fill="url(#ik-grad)"/>
+  <!-- Crisp folded envelope top facet -->
+  <path d="M64 18L108 58L64 62L20 58L64 18Z" fill="url(#ik-wing)" fill-opacity="0.92"/>
+  <!-- Inner privacy fold line -->
+  <path d="M20 58L64 74L108 58" stroke="#0F172A" stroke-opacity="0.28" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M64 18V104" stroke="#0F172A" stroke-opacity="0.22" stroke-width="3"/>
+  <!-- Subtle kite tail / secure check arc -->
+  <path d="M52 108C58 112 70 112 76 108" stroke="#2DD4BF" stroke-width="4" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,11 @@
+{
+  "name": "mailforge-edge-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/worker.test.mjs",
+    "dev": "wrangler dev",
+    "build": "wrangler deploy src/worker.ts --name mailforge-edge-worker --compatibility-date 2025-04-01 --compatibility-flags nodejs_compat --dry-run --outdir dist --minify"
+  }
+}

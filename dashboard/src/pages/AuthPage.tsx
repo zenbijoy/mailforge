@@ -1,0 +1,269 @@
+import { useState, type FormEvent } from 'react'
+import { Moon, ShieldCheck, Sun } from 'lucide-react'
+import { mailforgeApi, setCsrfToken } from '../lib/api'
+import type { I18nKey } from '../lib/i18n'
+import type { Locale, Theme, UserSessionInfo } from '../types'
+
+type AuthMode = 'login' | 'register' | 'forgot' | 'reset'
+
+interface AuthPageProps {
+  t: (key: I18nKey) => string
+  theme: Theme
+  onToggleTheme: () => void
+  locale: Locale
+  onToggleLocale: () => void
+  onAuthenticated: (user: UserSessionInfo) => void
+  onToast: (tone: 'success' | 'error' | 'info', title: string, detail?: string) => void
+}
+
+export function AuthPage({
+  t,
+  theme,
+  onToggleTheme,
+  onToggleLocale,
+  onAuthenticated,
+  onToast,
+}: AuthPageProps) {
+  const [mode, setMode] = useState<AuthMode>('login')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [inviteCode, setInviteCode] = useState('')
+  const [resetToken, setResetToken] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [infoMsg, setInfoMsg] = useState<string | null>(null)
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    setInfoMsg(null)
+    setSubmitting(true)
+    try {
+      if (mode === 'login') {
+        const user = await mailforgeApi.login(email.trim(), password)
+        setCsrfToken(user.csrf_token)
+        onAuthenticated(user)
+      } else if (mode === 'register') {
+        const user = await mailforgeApi.register({
+          email: email.trim(),
+          password,
+          display_name: displayName.trim() || null,
+          invite_code: inviteCode.trim() || null,
+        })
+        setCsrfToken(user.csrf_token)
+        onToast('success', t('authRegisterBtn'))
+        onAuthenticated(user)
+      } else if (mode === 'forgot') {
+        const res = await mailforgeApi.forgotPassword(email.trim())
+        setInfoMsg(res.message || 'If that account exists, reset instructions have been sent.')
+      } else {
+        const res = await mailforgeApi.resetPassword(resetToken.trim(), newPassword)
+        setInfoMsg(res.message || 'Password updated. You can now sign in.')
+        setMode('login')
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Request failed')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[var(--mf-bg)] text-[var(--mf-text)]">
+      <div className="flex items-center justify-between px-4 sm:px-6 h-14 border-b border-[var(--mf-border)]">
+        <div className="flex items-center gap-2">
+          <span className="h-7 w-7 rounded-lg bg-[var(--mf-accent)] text-white dark:text-[#042f2e] grid place-items-center font-bold text-sm">
+            M
+          </span>
+          <span className="font-semibold tracking-tight">{t('appName')}</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleLocale}
+            className="mf-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium"
+          >
+            {t('langToggle')}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="mf-btn-secondary p-1.5 rounded-lg"
+            aria-label={theme === 'dark' ? t('themeLight') : t('themeDark')}
+          >
+            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 grid place-items-center p-4">
+        <div className="mf-card w-full max-w-md p-6 sm:p-8 shadow-sm">
+          <div className="flex items-center gap-2 text-[var(--mf-accent)] text-xs font-medium mb-2">
+            <ShieldCheck className="h-4 w-4" />
+            <span>{t('appTagline')}</span>
+          </div>
+          <h1 className="text-xl font-semibold tracking-tight mb-5">
+            {mode === 'login' && t('authSignInTitle')}
+            {mode === 'register' && t('authRegisterTitle')}
+            {mode === 'forgot' && t('authForgotTitle')}
+            {mode === 'reset' && t('authResetTitle')}
+          </h1>
+
+          {error && (
+            <div role="alert" className="mb-4 p-3 rounded-lg border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300 text-sm">
+              {error}
+            </div>
+          )}
+          {infoMsg && (
+            <div role="status" className="mb-4 p-3 rounded-lg border border-teal-500/30 bg-teal-500/10 text-teal-800 dark:text-teal-200 text-sm">
+              {infoMsg}
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className="space-y-4">
+            {mode !== 'reset' && (
+              <div>
+                <label htmlFor="auth-email" className="block text-xs font-medium mb-1">
+                  {t('authEmail')}
+                </label>
+                <input
+                  id="auth-email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="mf-input w-full px-3 py-2 text-sm"
+                />
+              </div>
+            )}
+
+            {(mode === 'login' || mode === 'register') && (
+              <div>
+                <label htmlFor="auth-password" className="block text-xs font-medium mb-1">
+                  {t('authPassword')}
+                </label>
+                <input
+                  id="auth-password"
+                  type="password"
+                  required
+                  minLength={mode === 'register' ? 12 : 1}
+                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="mf-input w-full px-3 py-2 text-sm"
+                />
+              </div>
+            )}
+
+            {mode === 'register' && (
+              <>
+                <div>
+                  <label htmlFor="auth-display-name" className="block text-xs font-medium mb-1">
+                    Display name (optional)
+                  </label>
+                  <input
+                    id="auth-display-name"
+                    type="text"
+                    maxLength={120}
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    className="mf-input w-full px-3 py-2 text-sm"
+                  />
+                  <p className="text-xs text-[var(--mf-text-muted)] mt-1">{t('authRecoveryHint')}</p>
+                </div>
+                <div>
+                  <label htmlFor="auth-invite" className="block text-xs font-medium mb-1">
+                    {t('authInviteCode')}
+                  </label>
+                  <input
+                    id="auth-invite"
+                    type="text"
+                    required
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value)}
+                    className="mf-input mf-mono w-full px-3 py-2 text-sm"
+                  />
+                </div>
+              </>
+            )}
+
+            {mode === 'reset' && (
+              <>
+                <div>
+                  <label htmlFor="auth-token" className="block text-xs font-medium mb-1">
+                    {t('authResetToken')}
+                  </label>
+                  <input
+                    id="auth-token"
+                    type="text"
+                    required
+                    value={resetToken}
+                    onChange={(e) => setResetToken(e.target.value)}
+                    className="mf-input mf-mono w-full px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="auth-new-pass" className="block text-xs font-medium mb-1">
+                    {t('authNewPassword')}
+                  </label>
+                  <input
+                    id="auth-new-pass"
+                    type="password"
+                    required
+                    minLength={10}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="mf-input w-full px-3 py-2 text-sm"
+                  />
+                </div>
+              </>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="mf-btn-primary w-full py-2.5 rounded-lg text-sm font-medium disabled:opacity-60"
+            >
+              {submitting
+                ? t('loading')
+                : mode === 'login'
+                  ? t('authSignInBtn')
+                  : mode === 'register'
+                    ? t('authRegisterBtn')
+                    : mode === 'forgot'
+                      ? t('authForgotBtn')
+                      : t('authResetBtn')}
+            </button>
+          </form>
+
+          <div className="mt-5 pt-4 border-t border-[var(--mf-border)] flex flex-wrap gap-x-4 gap-y-2 text-xs">
+            {mode !== 'login' && (
+              <button type="button" onClick={() => setMode('login')} className="text-[var(--mf-accent)] hover:underline">
+                {t('authSwitchLogin')}
+              </button>
+            )}
+            {mode === 'login' && (
+              <>
+                <button type="button" onClick={() => setMode('register')} className="text-[var(--mf-accent)] hover:underline">
+                  {t('authSwitchRegister')}
+                </button>
+                <button type="button" onClick={() => setMode('forgot')} className="text-[var(--mf-text-muted)] hover:underline">
+                  {t('authSwitchForgot')}
+                </button>
+              </>
+            )}
+            {mode === 'forgot' && (
+              <button type="button" onClick={() => setMode('reset')} className="text-[var(--mf-text-muted)] hover:underline">
+                {t('authResetTitle')}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

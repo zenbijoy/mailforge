@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "MailForge Alias Creator",
+  "version": "0.1.0",
+  "description": "One-click random email alias and 24-hour temporary inbox creator. Reads no page content or passwords.",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "clipboardWrite"
+  ],
+  "action": {
+    "default_title": "MailForge Alias Creator",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none';"
+  }
+}

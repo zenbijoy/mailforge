@@ -1,0 +1,170 @@
+<script setup lang="ts">
+import { provide, ref, watch } from 'vue'
+import { useScopedI18n } from '@/i18n/app'
+import { useRoute, useRouter } from 'vue-router'
+
+import { useGlobalState } from '../store'
+import { api } from '../api'
+import { useIsMobile } from '../utils/composables'
+import type { MailItem } from '../utils/email-parser'
+import { FullscreenExitOutlined } from '@vicons/material'
+
+import { useWebPush } from './index/useWebPush'
+import AddressBar from './index/AddressBar.vue';
+import MailBox from '../components/MailBox.vue';
+import AccountSettings from './index/AccountSettings.vue';
+import Appearance from './common/Appearance.vue';
+import Webhook from './index/Webhook.vue';
+import Attachment from './index/Attachment.vue';
+import About from './common/About.vue';
+import SimpleIndex from './index/SimpleIndex.vue';
+
+const { settings, openSettings, indexTab, globalTabplacement, useSimpleIndex, inboxShowTotal } = useGlobalState()
+const message = useMessage()
+const route = useRoute()
+const router = useRouter()
+const isMobile = useIsMobile()
+provide('webPush', useWebPush())
+
+const { t } = useScopedI18n('views.Index')
+
+interface MailboxItem extends MailItem {
+  id: string | number
+  is_unread?: number
+  checked?: boolean
+}
+
+interface FetchMailResult {
+  results: MailboxItem[]
+  count?: number
+  hasMore?: boolean
+}
+
+const missingMail = ref(false)
+const fetchMailData = async (limit: number, offset: number): Promise<FetchMailResult> => {
+  if (Number(mailIdQuery.value) > 0) {
+    const query = mailBoxKey.value
+    const singleMail = await api.fetch<MailboxItem | null>(`/api/mail/${mailIdQuery.value}`);
+    if (query === mailBoxKey.value) missingMail.value = !singleMail;
+    if (singleMail) return { results: [singleMail], count: 1 };
+    return { results: [], count: 0 };
+  }
+  const pagination = inboxShowTotal.value ? '' : '&pagination=simple';
+  return await api.fetch<FetchMailResult>(`/api/mails?limit=${limit}&offset=${offset}${pagination}`);
+};
+
+const deleteMail = async (curMailId: string | number): Promise<void> => {
+  await api.fetch(`/api/mails/${curMailId}`, { method: 'DELETE' });
+};
+
+const updateMailReadStatus = async (id: string | number, isUnread: boolean): Promise<void> => {
+  await api.fetch(`/api/mails/${id}/read`, {
+    method: 'PATCH',
+    body: JSON.stringify({ isUnread }),
+    showLoading: false
+  })
+}
+
+const saveToS3 = async (mail_id: string | number, filename: string, blob: Blob): Promise<void> => {
+  try {
+    const { url } = await api.fetch<{ url: string }>(`/api/attachment/put_url`, {
+      method: 'POST',
+      body: JSON.stringify({ key: `${mail_id}/${filename}` })
+    });
+    // upload to s3 by formdata
+    const formData = new FormData();
+    formData.append(filename, blob);
+    await fetch(url, {
+      method: 'PUT',
+      body: formData
+    });
+    message.success(t('saveToS3Success'));
+  } catch (error: unknown) {
+    console.error(error);
+    message.error(error instanceof Error ? error.message || "save to s3 error" : String(error));
+  }
+}
+
+const mailBoxKey = ref<string | number>("")
+const mailIdQuery = ref("")
+const showMailIdQuery = ref(false)
+
+const queryMail = () => {
+  missingMail.value = false;
+  mailBoxKey.value = Date.now();
+}
+
+const enterSimpleMode = () => {
+  if (showMailIdQuery.value) {
+    router.replace({ query: { ...route.query, mail_id: undefined }, hash: route.hash })
+  }
+  useSimpleIndex.value = true
+}
+
+watch(() => route.query.mail_id, (mailId) => {
+  const normalizedMailId = Array.isArray(mailId) ? mailId[0] : mailId;
+  if (!normalizedMailId) {
+    showMailIdQuery.value = false;
+    mailIdQuery.value = "";
+  } else {
+    indexTab.value = 'mailbox';
+    showMailIdQuery.value = true;
+    mailIdQuery.value = normalizedMailId;
+  }
+  queryMail();
+}, { immediate: true })
+</script>
+
+<template>
+  <div>
+    <div v-if="useSimpleIndex && !showMailIdQuery">
+      <SimpleIndex :key="Number(inboxShowTotal)" />
+    </div>
+    <div v-else>
+      <AddressBar />
+      <n-tabs v-if="settings.address" type="card" v-model:value="indexTab" :placement="globalTabplacement">
+        <template #prefix v-if="!isMobile">
+          <n-button @click="enterSimpleMode" tertiary size="small">
+            <template #icon>
+              <n-icon>
+                <FullscreenExitOutlined />
+              </n-icon>
+            </template>
+            {{ t('enterSimpleMode') }}
+          </n-button>
+        </template>
+        <n-tab-pane name="mailbox" :tab="t('inbox')">
+          <div v-if="showMailIdQuery" style="margin-bottom: 10px;">
+            <n-input-group>
+              <n-input v-model:value="mailIdQuery" />
+              <n-button @click="queryMail" type="primary" tertiary>
+                {{ t('query') }}
+              </n-button>
+            </n-input-group>
+            <n-text v-if="missingMail" type="warning">{{ t('missingMail') }}</n-text>
+          </div>
+          <MailBox :key="`${mailBoxKey}:${inboxShowTotal}`" :showEMailTo="false" :showReply="false" :showSaveS3="openSettings.isS3Enabled"
+            :saveToS3="saveToS3" :enableUserDeleteEmail="openSettings.enableUserDeleteEmail"
+            :fetchMailData="fetchMailData" :deleteMail="deleteMail" :showFilterInput="true"
+            :enableMailReadStatus="openSettings.enableMailReadStatus" :updateMailReadStatus="updateMailReadStatus"
+            :enableMailProcessing="settings.enableMailProcessing || settings.enableCustomMailProcessing" />
+        </n-tab-pane>
+        <n-tab-pane name="accountSettings" :tab="t('mailboxSettings')">
+          <AccountSettings />
+        </n-tab-pane>
+        <n-tab-pane name="appearance" :tab="t('appearance')">
+          <Appearance :showUseSimpleIndex="true" />
+        </n-tab-pane>
+        <n-tab-pane v-if="openSettings.enableWebhook" name="webhook" :tab="t('webhookSettings')">
+          <Webhook />
+        </n-tab-pane>
+        <n-tab-pane v-if="openSettings.isS3Enabled" name="s3_attachment" :tab="t('s3Attachment')">
+          <Attachment />
+        </n-tab-pane>
+        <n-tab-pane v-if="openSettings.enableIndexAbout" name="about" :tab="t('about')">
+          <About />
+        </n-tab-pane>
+      </n-tabs>
+    </div>
+  </div>
+</template>

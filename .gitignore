@@ -1,0 +1,42 @@
+# Secrets and environment files (NEVER commit)
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+wrangler.toml
+!lite/pages/wrangler.toml
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+!*secret*.md
+
+# Local databases and scratch files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / frontend / extensions
+node_modules/
+dist/
+build/
+coverage/
+.wrangler/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log

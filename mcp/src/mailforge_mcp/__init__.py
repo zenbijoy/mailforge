@@ -1,0 +1,1 @@
+"""MailForge FastMCP server package."""

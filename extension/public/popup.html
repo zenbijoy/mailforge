@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MailForge Alias Creator</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="logo" aria-hidden="true">M</div>
+        <div>
+          <h1>MailForge</h1>
+          <p class="subtitle">One-click alias creator</p>
+        </div>
+      </header>
+
+      <div class="privacy-note" role="note">
+        No page content, forms, or passwords are ever read. Only the current tab hostname is used as an optional alias note.
+      </div>
+
+      <section class="actions" aria-label="Quick actions">
+        <button id="btn-create-alias" type="button" class="btn btn-primary">
+          Create Random Alias
+        </button>
+        <button id="btn-create-temp" type="button" class="btn btn-secondary">
+          Create Temp Inbox (24h)
+        </button>
+      </section>
+
+      <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+
+      <section class="recent-section" aria-label="Recently created aliases">
+        <h2>Recent aliases</h2>
+        <ul id="recent-list" class="recent-list"></ul>
+      </section>
+
+      <details id="settings-panel" class="settings">
+        <summary>Connection settings</summary>
+        <form id="settings-form" class="settings-form">
+          <label for="base-url">MailForge Base URL</label>
+          <input
+            id="base-url"
+            type="url"
+            placeholder="https://api.example.com"
+            autocomplete="off"
+            required
+          />
+
+          <label for="api-key">Scoped API Key (<span class="mono">mf_live_…</span>)</label>
+          <input
+            id="api-key"
+            type="password"
+            placeholder="mf_live_…"
+            autocomplete="off"
+            required
+          />
+
+          <button type="submit" class="btn btn-secondary btn-small">Save settings</button>
+        </form>
+      </details>
+    </main>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

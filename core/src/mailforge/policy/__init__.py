@@ -1,0 +1,51 @@
+"""Pure-Python address normalization, reserved-name, and alias policy helpers."""
+
+from .address import (
+    DEFAULT_TEMP_TTL_SECONDS,
+    MAX_TEMP_TTL_SECONDS,
+    MIN_TEMP_TTL_SECONDS,
+    AddressPolicyError,
+    NormalizedAddress,
+    extract_routing_target,
+    generate_random_local_part,
+    normalize_email_address,
+    route_plus_tag,
+    validate_alias_kind_and_expiry,
+    validate_custom_local_part,
+)
+from .reserved_names import (
+    BRAND_NAMES,
+    PRODUCT_NAMES,
+    RESERVED_LOCAL_PARTS,
+    RESERVED_LOCAL_PARTS_FOLDED,
+    ROLE_SYSTEM_RFC_NAMES,
+    assert_not_reserved_local_part,
+    contains_non_ascii,
+    fold_local_part,
+    is_reserved_local_part,
+    strip_plus_tag,
+)
+
+__all__ = [
+    "BRAND_NAMES",
+    "DEFAULT_TEMP_TTL_SECONDS",
+    "MAX_TEMP_TTL_SECONDS",
+    "MIN_TEMP_TTL_SECONDS",
+    "PRODUCT_NAMES",
+    "RESERVED_LOCAL_PARTS",
+    "RESERVED_LOCAL_PARTS_FOLDED",
+    "ROLE_SYSTEM_RFC_NAMES",
+    "AddressPolicyError",
+    "NormalizedAddress",
+    "assert_not_reserved_local_part",
+    "contains_non_ascii",
+    "extract_routing_target",
+    "fold_local_part",
+    "generate_random_local_part",
+    "is_reserved_local_part",
+    "normalize_email_address",
+    "route_plus_tag",
+    "strip_plus_tag",
+    "validate_alias_kind_and_expiry",
+    "validate_custom_local_part",
+]

@@ -1,0 +1,79 @@
+name = "mailforge-lite"
+main = "src/worker.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = [ "nodejs_compat" ]
+keep_vars = true
+
+# Optional custom domain route:
+# routes = [
+#   { pattern = "mail.example.com", custom_domain = true },
+# ]
+
+# Optional bundled frontend static assets:
+# [assets]
+# directory = "../frontend/dist/"
+# binding = "ASSETS"
+# run_worker_first = true
+
+# Scheduled cleanup cron (Rule 4 / free-tier D1 500 MB survival):
+[triggers]
+crons = [ "0 0 * * *" ]
+
+# MailForge Lite (Phase 1) is strictly RECEIVE-FIRST (Rule 2):
+# Do NOT configure SEND_MAIL, SEND_MAIL_DOMAINS, RESEND_TOKEN, SMTP_CONFIG,
+# ENABLE_AUTO_REPLY, FORWARD_ADDRESS_LIST, or SUBDOMAIN_FORWARD_ADDRESS_LIST.
+# Configure postmaster@ and abuse@ operator forwarding in Cloudflare Email Routing
+# dashboard as Custom Address rules (takes priority over the catch-all Worker).
+
+[vars]
+TITLE = "MailForge Lite"
+PREFIX = "mf"
+# Optional regex enforced on local-part (invalid regex fails CLOSED):
+# ADDRESS_CHECK_REGEX = "^[a-z0-9][a-z0-9._-]*$"
+# MIN_ADDRESS_LEN = 3
+MAX_ADDRESS_LEN = 30
+# DISABLE_CUSTOM_ADDRESS_NAME = true
+
+# Private alpha defaults — keep open signup closed until owner enables with Turnstile + PASSWORDS:
+DISABLE_USER_SYSTEM = true
+ENABLE_USER_CREATE_EMAIL = false
+DISABLE_ANONYMOUS_USER_CREATE_EMAIL = true
+DISABLE_ADMIN_PASSWORD_CHECK = false
+ENABLE_USER_DELETE_EMAIL = true
+
+# Address expiry & batched cleanup (free-tier D1 survival budget):
+ENABLE_ADDRESS_EXPIRY = true
+CLEANUP_BATCH_SIZE = 500
+
+# Turnstile Free (required; worker fails CLOSED if keys are missing):
+# Set CF_TURNSTILE_SITE_KEY here (public) and CF_TURNSTILE_SECRET_KEY via `wrangler secret put`.
+# CF_TURNSTILE_SITE_KEY = ""
+ENABLE_GLOBAL_TURNSTILE_CHECK = true
+
+# Domains allowed to receive mail (replace with your own Cloudflare-managed domain):
+DEFAULT_DOMAINS = [ "example.com" ]
+DOMAINS = [ "example.com" ]
+
+# Secrets MUST be set via `pnpm exec wrangler secret put <NAME>` (never committed here):
+#   - JWT_SECRET
+#   - ADMIN_PASSWORDS (JSON array, e.g. ["<strong-random-password>"])
+#   - PASSWORDS (JSON array for private alpha site gate)
+#   - CF_TURNSTILE_SECRET_KEY
+
+# Optional junk-mail SPF/DKIM/DMARC filtering:
+# ENABLE_CHECK_JUNK_MAIL = true
+# JUNK_MAIL_CHECK_LIST = ["spf", "dkim", "dmarc"]
+# REMOVE_EXCEED_SIZE_ATTACHMENT = true
+# ENABLE_MAIL_GZIP = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mailforge-lite"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Optional per-IP rate limiting binding (recommended for private alpha):
+# [[unsafe.bindings]]
+# name = "RATE_LIMITER"
+# type = "ratelimit"
+# namespace_id = "1001"
+# simple = { limit = 10, period = 60 }

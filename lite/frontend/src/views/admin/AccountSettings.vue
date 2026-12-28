@@ -1,0 +1,524 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, h } from 'vue';
+import { useScopedI18n } from '@/i18n/app'
+import {
+    NButton, NPopconfirm, NInput, NSelect, NRadioGroup, NRadio, NSwitch,
+    type DataTableColumns
+} from 'naive-ui'
+
+import { useGlobalState } from '../../store'
+import { api } from '../../api'
+import { getErrorMessage } from '../../utils'
+
+type MatchMode = 'any' | 'all'
+
+interface EmailForwardingRule {
+    domains?: string[]
+    forward: string
+    sourcePatterns?: string[]
+    sourceMatchMode?: MatchMode
+    recipientPatterns?: string[]
+    recipientMatchMode?: MatchMode
+    deleteOriginal?: boolean
+}
+
+interface EmailRuleSettings {
+    blockReceiveUnknowAddressEmail: boolean
+    emailForwardingList: EmailForwardingRule[]
+}
+
+interface AddressCreationSubdomainMatchStatus {
+    envConfigured: boolean
+    envEnabled: boolean
+    storedEnabled: boolean | undefined
+    effectiveEnabled: boolean
+}
+
+interface SendMailLimitConfig {
+    dailyEnabled?: boolean
+    monthlyEnabled?: boolean
+    dailyLimit?: number | null
+    monthlyLimit?: number | null
+}
+
+interface AccountSettingsResponse {
+    blockList?: string[]
+    sendBlockList?: string[]
+    verifiedAddressList?: string[]
+    fromBlockList?: string[]
+    noLimitSendAddressList?: string[]
+    emailRuleSettings?: Partial<EmailRuleSettings>
+    addressCreationSubdomainMatchStatus?: Partial<AddressCreationSubdomainMatchStatus>
+    sendMailLimitConfig?: SendMailLimitConfig
+}
+
+const { loading, openSettings } = useGlobalState()
+const message = useMessage()
+
+const { t } = useScopedI18n('views.admin.AccountSettings')
+
+const addressBlockList = ref<string[]>([])
+const sendAddressBlockList = ref<string[]>([])
+const noLimitSendAddressList = ref<string[]>([])
+const verifiedAddressList = ref<string[]>([])
+const fromBlockList = ref<string[]>([])
+const emailRuleSettings = ref<EmailRuleSettings>({
+    blockReceiveUnknowAddressEmail: false,
+    emailForwardingList: []
+})
+const ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE = {
+    FOLLOW_ENV: 'follow_env',
+    FORCE_ENABLE: 'force_enable',
+    FORCE_DISABLE: 'force_disable'
+} as const
+type SubdomainMatchMode = typeof ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE[keyof typeof ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE]
+
+const DEFAULT_SEND_MAIL_DAILY_LIMIT = 100
+const DEFAULT_SEND_MAIL_MONTHLY_LIMIT = 3000
+const addressCreationSubdomainMatchMode = ref<SubdomainMatchMode>(ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FOLLOW_ENV)
+const sendMailDailyLimitEnabled = ref(false)
+const sendMailMonthlyLimitEnabled = ref(false)
+const sendMailDailyLimit = ref<number | null>(DEFAULT_SEND_MAIL_DAILY_LIMIT)
+const sendMailMonthlyLimit = ref<number | null>(DEFAULT_SEND_MAIL_MONTHLY_LIMIT)
+const addressCreationSubdomainMatchStatus = ref<AddressCreationSubdomainMatchStatus>({
+    envConfigured: false,
+    envEnabled: false,
+    storedEnabled: undefined,
+    effectiveEnabled: false
+})
+const subdomainMatchEnvLocked = computed(() => {
+    return addressCreationSubdomainMatchStatus.value.envConfigured
+        && !addressCreationSubdomainMatchStatus.value.envEnabled
+})
+const subdomainMatchModeOptions = computed(() => {
+    return [
+        {
+            value: ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FOLLOW_ENV,
+            label: t('create_address_subdomain_match_follow_env')
+        },
+        {
+            value: ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FORCE_ENABLE,
+            label: t('create_address_subdomain_match_force_enable')
+        },
+        {
+            value: ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FORCE_DISABLE,
+            label: t('create_address_subdomain_match_force_disable')
+        }
+    ]
+})
+
+const showEmailForwardingModal = ref(false)
+const emailForwardingList = ref<EmailForwardingRule[]>([])
+
+
+const emailForwardingColumns: DataTableColumns<EmailForwardingRule> = [
+    {
+        title: t('domain_list'),
+        key: 'domains',
+        render: (row, index) => {
+            return h(NSelect, {
+                value: Array.isArray(row.domains) ? row.domains : [],
+                onUpdateValue: (val: string[]) => {
+                    emailForwardingList.value[index].domains = val
+                },
+                options: openSettings.value?.domains || [],
+                multiple: true,
+                filterable: true,
+                tag: true,
+                placeholder: t('select_domain')
+            })
+        }
+    },
+    {
+        title: t('source_patterns'),
+        key: 'sourcePatterns',
+        render: (row, index) => {
+            return h('div', { style: 'display: flex; flex-direction: column; gap: 4px;' }, [
+                h(NSelect, {
+                    value: Array.isArray(row.sourcePatterns) ? row.sourcePatterns : [],
+                    onUpdateValue: (val: string[]) => {
+                        emailForwardingList.value[index].sourcePatterns = val
+                    },
+                    multiple: true,
+                    filterable: true,
+                    tag: true,
+                    placeholder: t('source_patterns_placeholder'),
+                    'aria-label': t('source_patterns')
+                }, {
+                    empty: () => h('span', { style: 'color: #999; font-size: 12px;' }, t('manualInputPrompt'))
+                }),
+                h(NRadioGroup, {
+                    value: row.sourceMatchMode || 'any',
+                    onUpdateValue: (val: string) => {
+                        emailForwardingList.value[index].sourceMatchMode = val === 'all' ? 'all' : 'any'
+                    },
+                    size: 'small',
+                    style: 'margin-top: 4px;'
+                }, {
+                    default: () => [
+                        h(NRadio, { value: 'any' }, { default: () => t('match_any') }),
+                        h(NRadio, { value: 'all' }, { default: () => t('match_all') })
+                    ]
+                })
+            ])
+        }
+    },
+    {
+        title: t('recipient_patterns'),
+        key: 'recipientPatterns',
+        render: (row, index) => {
+            return h('div', { style: 'display: flex; flex-direction: column; gap: 4px;' }, [
+                h(NSelect, {
+                    value: Array.isArray(row.recipientPatterns) ? row.recipientPatterns : [],
+                    onUpdateValue: (val: string[]) => {
+                        emailForwardingList.value[index].recipientPatterns = val
+                    },
+                    multiple: true,
+                    filterable: true,
+                    tag: true,
+                    placeholder: t('recipient_patterns_placeholder'),
+                    'aria-label': t('recipient_patterns')
+                }, {
+                    empty: () => h('span', { style: 'color: #999; font-size: 12px;' }, t('manualInputPrompt'))
+                }),
+                h(NRadioGroup, {
+                    value: row.recipientMatchMode || 'any',
+                    onUpdateValue: (val: string) => {
+                        emailForwardingList.value[index].recipientMatchMode = val === 'all' ? 'all' : 'any'
+                    },
+                    size: 'small',
+                    style: 'margin-top: 4px;'
+                }, {
+                    default: () => [
+                        h(NRadio, { value: 'any' }, { default: () => t('match_any') }),
+                        h(NRadio, { value: 'all' }, { default: () => t('match_all') })
+                    ]
+                })
+            ])
+        }
+    },
+    {
+        title: t('forward_address'),
+        key: 'forward',
+        render: (row, index) => {
+            return h(NInput, {
+                value: row.forward,
+                onUpdateValue: (val: string) => {
+                    emailForwardingList.value[index].forward = val
+                },
+                placeholder: 'forward@example.com'
+            })
+        }
+    },
+    {
+        title: t('delete_original'),
+        key: 'deleteOriginal',
+        render: (row, index) => h(NSwitch, {
+            value: row.deleteOriginal === true,
+            'aria-label': t('delete_original'),
+            onUpdateValue: (val: boolean) => {
+                emailForwardingList.value[index] = {
+                    ...emailForwardingList.value[index],
+                    deleteOriginal: val
+                }
+            }
+        })
+    },
+    {
+        title: t('actions'),
+        key: 'actions',
+        render: (_row, index) => {
+            return h('div', { style: 'display: flex; gap: 8px;' }, [
+                h(NPopconfirm, {
+                    onPositiveClick: () => {
+                        emailForwardingList.value = emailForwardingList.value.filter((_, i) => i !== index)
+                        message.success(t('delete_success'))
+                    }
+                }, {
+                    default: () => t('delete_rule_confirm'),
+                    trigger: () => h(NButton, {
+                        size: 'small',
+                        type: 'error'
+                    }, { default: () => t('delete_rule') })
+                })
+            ])
+        }
+    }
+]
+
+const openEmailForwardingModal = () => {
+    // 从 emailRuleSettings 转换出列表数据
+    emailForwardingList.value = emailRuleSettings.value.emailForwardingList ?
+        emailRuleSettings.value.emailForwardingList.map(rule => ({ ...rule })) : []
+    showEmailForwardingModal.value = true
+}
+
+const addNewEmailForwardingItem = () => {
+    emailForwardingList.value = [
+        ...emailForwardingList.value,
+        {
+            domains: [],
+            forward: '',
+            sourcePatterns: [],
+            sourceMatchMode: 'any',
+            recipientPatterns: [],
+            recipientMatchMode: 'any'
+        }
+    ]
+}
+
+const MAX_REGEX_LENGTH = 200
+
+const validateForwardingRules = () => {
+    for (let i = 0; i < emailForwardingList.value.length; i++) {
+        const rule = emailForwardingList.value[i]
+
+        // 验证转发地址
+        if (!rule.forward || rule.forward.trim() === '') {
+            message.error(`${t('forward_address_required')} (${t('rule_index')} ${i + 1})`)
+            return false
+        }
+
+        // 验证正则表达式
+        for (const patterns of [rule.sourcePatterns, rule.recipientPatterns]) {
+            for (const pattern of patterns || []) {
+                // 检查长度
+                if (pattern.length > MAX_REGEX_LENGTH) {
+                    message.error(`${t('regex_too_long')}: ${pattern.substring(0, 30)}...`)
+                    return false
+                }
+                // 检查正则有效性
+                try {
+                    new RegExp(pattern, 'i')
+                } catch (e) {
+                    message.error(`${t('regex_invalid')}: ${pattern}`)
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+const saveEmailForwardingConfig = () => {
+    if (!validateForwardingRules()) {
+        return
+    }
+    emailRuleSettings.value.emailForwardingList = [...emailForwardingList.value]
+    showEmailForwardingModal.value = false
+}
+
+const getSubdomainMatchModeByStoredValue = (storedEnabled: boolean | undefined): SubdomainMatchMode => {
+    if (storedEnabled === true) {
+        return ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FORCE_ENABLE
+    }
+    if (storedEnabled === false) {
+        return ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FORCE_DISABLE
+    }
+    return ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FOLLOW_ENV
+}
+
+const getSubdomainMatchPayloadValue = (mode: SubdomainMatchMode): boolean | null => {
+    if (mode === ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FORCE_ENABLE) {
+        return true
+    }
+    if (mode === ADDRESS_CREATION_SUBDOMAIN_MATCH_MODE.FORCE_DISABLE) {
+        return false
+    }
+    return null
+}
+
+const getSendMailLimitPayload = () => {
+    return {
+        dailyEnabled: sendMailDailyLimitEnabled.value,
+        monthlyEnabled: sendMailMonthlyLimitEnabled.value,
+        dailyLimit: sendMailDailyLimitEnabled.value ? sendMailDailyLimit.value : null,
+        monthlyLimit: sendMailMonthlyLimitEnabled.value ? sendMailMonthlyLimit.value : null
+    }
+}
+
+const isValidSendMailLimit = (value: number | null): value is number => {
+    return typeof value === 'number' && Number.isInteger(value) && value >= -1
+}
+
+const validateSendMailLimit = () => {
+    if (sendMailDailyLimitEnabled.value && !isValidSendMailLimit(sendMailDailyLimit.value)) {
+        message.error(t('send_mail_daily_limit_invalid'))
+        return false
+    }
+    if (sendMailMonthlyLimitEnabled.value && !isValidSendMailLimit(sendMailMonthlyLimit.value)) {
+        message.error(t('send_mail_monthly_limit_invalid'))
+        return false
+    }
+    return true
+}
+
+const fetchData = async ({ suppressErrorMessage = false } = {}) => {
+    try {
+        const res = await api.fetch<AccountSettingsResponse>(`/admin/account_settings`)
+        addressBlockList.value = res.blockList || []
+        sendAddressBlockList.value = res.sendBlockList || []
+        verifiedAddressList.value = res.verifiedAddressList || []
+        fromBlockList.value = res.fromBlockList || []
+        noLimitSendAddressList.value = res.noLimitSendAddressList || []
+        emailRuleSettings.value = {
+            blockReceiveUnknowAddressEmail: res.emailRuleSettings?.blockReceiveUnknowAddressEmail ?? true,
+            emailForwardingList: []
+        }
+        addressCreationSubdomainMatchStatus.value = {
+            envConfigured: !!res.addressCreationSubdomainMatchStatus?.envConfigured,
+            envEnabled: !!res.addressCreationSubdomainMatchStatus?.envEnabled,
+            storedEnabled: typeof res.addressCreationSubdomainMatchStatus?.storedEnabled === 'boolean'
+                ? res.addressCreationSubdomainMatchStatus.storedEnabled
+                : undefined,
+            effectiveEnabled: !!res.addressCreationSubdomainMatchStatus?.effectiveEnabled
+        }
+        addressCreationSubdomainMatchMode.value = getSubdomainMatchModeByStoredValue(
+            addressCreationSubdomainMatchStatus.value.storedEnabled
+        )
+        const sendMailLimitConfig = res.sendMailLimitConfig
+        sendMailDailyLimitEnabled.value = !!sendMailLimitConfig?.dailyEnabled
+        sendMailMonthlyLimitEnabled.value = !!sendMailLimitConfig?.monthlyEnabled
+        sendMailDailyLimit.value = sendMailDailyLimitEnabled.value
+            ? (sendMailLimitConfig?.dailyLimit ?? DEFAULT_SEND_MAIL_DAILY_LIMIT)
+            : DEFAULT_SEND_MAIL_DAILY_LIMIT
+        sendMailMonthlyLimit.value = sendMailMonthlyLimitEnabled.value
+            ? (sendMailLimitConfig?.monthlyLimit ?? DEFAULT_SEND_MAIL_MONTHLY_LIMIT)
+            : DEFAULT_SEND_MAIL_MONTHLY_LIMIT
+    } catch (error) {
+        if (!suppressErrorMessage) {
+            message.error(getErrorMessage(error));
+        }
+        throw error
+    }
+}
+
+const save = async () => {
+    try {
+        const payload = {
+            blockList: addressBlockList.value || [],
+            sendBlockList: [],
+            verifiedAddressList: verifiedAddressList.value || [],
+            fromBlockList: fromBlockList.value || [],
+            noLimitSendAddressList: [],
+            emailRuleSettings: {
+                blockReceiveUnknowAddressEmail: emailRuleSettings.value.blockReceiveUnknowAddressEmail,
+                emailForwardingList: []
+            },
+            addressCreationSettings: {
+                enableSubdomainMatch: getSubdomainMatchPayloadValue(addressCreationSubdomainMatchMode.value)
+            },
+            sendMailLimitConfig: {
+                dailyEnabled: false,
+                monthlyEnabled: false,
+                dailyLimit: null,
+                monthlyLimit: null
+            }
+        }
+        await api.fetch(`/admin/account_settings`, {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        })
+        message.success(t('successTip'))
+    } catch (error) {
+        message.error(getErrorMessage(error));
+        return
+    }
+
+    try {
+        await fetchData({ suppressErrorMessage: true })
+    } catch (error) {
+        console.warn('Failed to refresh account settings after save', error)
+        message.warning(getErrorMessage(error));
+    }
+}
+
+
+onMounted(async () => {
+    try {
+        await fetchData();
+    } catch {
+        // 首次加载失败时，错误提示已经在 fetchData 内部统一处理，这里无需重复提示。
+    }
+})
+</script>
+
+<template>
+    <div class="center">
+        <n-card :bordered="false" embedded style="max-width: 600px;">
+            <n-alert :show-icon="false" :bordered="false" type="warning" style="margin-bottom: 10px;">
+                <span>{{ t("tip") }}</span>
+            </n-alert>
+            <n-flex justify="end">
+                <n-button @click="save" type="primary" :loading="loading">
+                    {{ t('save') }}
+                </n-button>
+            </n-flex>
+            <n-form-item-row :label="t('address_block_list')">
+                <n-select v-model:value="addressBlockList" filterable multiple tag
+                    :placeholder="t('address_block_list_placeholder')">
+                    <template #empty>
+                        <n-text depth="3">
+                            {{ t('manualInputPrompt') }}
+                        </n-text>
+                    </template>
+                </n-select>
+            </n-form-item-row>
+            <n-form-item-row :label="t('verified_address_list')">
+                <n-select v-model:value="verifiedAddressList" filterable multiple tag
+                    :placeholder="t('verified_address_list')">
+                    <template #empty>
+                        <n-text depth="3">
+                            {{ t('manualInputPrompt') }}
+                        </n-text>
+                    </template>
+                </n-select>
+            </n-form-item-row>
+            <n-form-item-row :label="t('fromBlockList')">
+                <n-select v-model:value="fromBlockList" filterable multiple tag :placeholder="t('fromBlockList')">
+                    <template #empty>
+                        <n-text depth="3">
+                            {{ t('manualInputPrompt') }}
+                        </n-text>
+                    </template>
+                </n-select>
+            </n-form-item-row>
+            <n-form-item-row :label="t('block_receive_unknow_address_email')">
+                <n-switch v-model:value="emailRuleSettings.blockReceiveUnknowAddressEmail" :round="false" />
+            </n-form-item-row>
+            <n-form-item-row :label="t('create_address_subdomain_match')">
+                <n-flex vertical style="width: 100%;">
+                    <n-radio-group v-model:value="addressCreationSubdomainMatchMode">
+                        <n-space vertical size="small">
+                            <n-radio v-for="item in subdomainMatchModeOptions" :key="item.value" :value="item.value">
+                                {{ item.label }}
+                            </n-radio>
+                        </n-space>
+                    </n-radio-group>
+                    <n-text depth="3">
+                        {{ t('create_address_subdomain_match_tip') }}
+                    </n-text>
+                    <n-text depth="3">
+                        {{ t('create_address_subdomain_match_note') }}
+                    </n-text>
+                    <n-text depth="3">
+                        {{ t('create_address_subdomain_match_follow_env_note') }}
+                    </n-text>
+                    <n-alert v-if="subdomainMatchEnvLocked" type="warning" :show-icon="false" :bordered="false">
+                        {{ t('create_address_subdomain_match_env_locked') }}
+                    </n-alert>
+                </n-flex>
+            </n-form-item-row>
+        </n-card>
+    </div>
+</template>
+
+<style scoped>
+.center {
+    display: flex;
+    text-align: start;
+    place-items: center;
+    justify-content: center;
+    margin: 20px;
+}
+</style>
