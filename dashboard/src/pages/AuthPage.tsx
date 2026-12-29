@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Moon, ShieldCheck, Sun } from 'lucide-react'
+import { Lock, Moon, ShieldCheck, Sun } from 'lucide-react'
 import { mailforgeApi, setCsrfToken } from '../lib/api'
 import type { I18nKey } from '../lib/i18n'
 import type { Locale, Theme, UserSessionInfo } from '../types'
@@ -71,196 +71,269 @@ export function AuthPage({
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--mf-bg)] text-[var(--mf-text)]">
-      <div className="flex items-center justify-between px-4 sm:px-6 h-14 border-b border-[var(--mf-border)]">
-        <div className="flex items-center gap-2">
-          <span className="h-7 w-7 rounded-lg bg-[var(--mf-accent)] text-white dark:text-[#042f2e] grid place-items-center font-bold text-sm">
-            M
+    <div className="min-h-screen grid lg:grid-cols-12 mf-canvas text-[var(--mf-text)]">
+      {/* Left editorial Observatory manifesto panel */}
+      <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between p-10 border-r border-[var(--mf-border)] bg-[var(--mf-surface)]">
+        <div className="flex items-center gap-2.5">
+          <span className="h-8 w-8 rounded-md bg-[var(--mf-accent)] text-white dark:text-[#042423] grid place-items-center font-bold text-xs mf-mono">
+            MF
           </span>
           <span className="font-semibold tracking-tight">{t('appName')}</span>
+          <span className="mf-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--mf-border)] text-[var(--mf-text-muted)]">
+            OBSERVATORY
+          </span>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleLocale}
-            className="mf-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium"
-          >
-            {t('langToggle')}
-          </button>
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="mf-btn-secondary p-1.5 rounded-lg"
-            aria-label={theme === 'dark' ? t('themeLight') : t('themeDark')}
-          >
-            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
-        </div>
-      </div>
 
-      <div className="flex-1 grid place-items-center p-4">
-        <div className="mf-card w-full max-w-md p-6 sm:p-8 shadow-sm">
-          <div className="flex items-center gap-2 text-[var(--mf-accent)] text-xs font-medium mb-2">
-            <ShieldCheck className="h-4 w-4" />
-            <span>{t('appTagline')}</span>
+        <div className="space-y-6 max-w-sm">
+          <div className="mf-stamp inline-flex items-center gap-1.5 px-2.5 py-1 mf-mono text-[10px] font-semibold uppercase tracking-widest text-[var(--mf-stamp)]">
+            <ShieldCheck className="h-3.5 w-3.5" /> Zero-Tracking Inbox Shield
           </div>
-          <h1 className="text-xl font-semibold tracking-tight mb-5">
-            {mode === 'login' && t('authSignInTitle')}
-            {mode === 'register' && t('authRegisterTitle')}
-            {mode === 'forgot' && t('authForgotTitle')}
-            {mode === 'reset' && t('authResetTitle')}
-          </h1>
+          <h2 className="text-3xl font-semibold mf-display">
+            Every signup gets its own sealed postal slot.
+          </h2>
+          <p className="text-sm text-[var(--mf-text-muted)] leading-relaxed">
+            Receive verification codes in English & বাংলা, spot leaked aliases immediately, and isolate untrusted HTML inside zero-script sandboxes.
+          </p>
 
-          {error && (
-            <div role="alert" className="mb-4 p-3 rounded-lg border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300 text-sm">
-              {error}
+          <div className="space-y-2.5 pt-4 border-t border-[var(--mf-border)] mf-mono text-[11px] text-[var(--mf-text-muted)]">
+            <div className="flex items-center justify-between">
+              <span>TENANT ISOLATION</span>
+              <span className="text-[var(--mf-accent)] font-semibold">FORCE RLS</span>
             </div>
-          )}
-          {infoMsg && (
-            <div role="status" className="mb-4 p-3 rounded-lg border border-teal-500/30 bg-teal-500/10 text-teal-800 dark:text-teal-200 text-sm">
-              {infoMsg}
+            <div className="flex items-center justify-between">
+              <span>AT-REST CIPHER</span>
+              <span className="text-[var(--mf-accent)] font-semibold">AES-256-GCM</span>
             </div>
-          )}
+            <div className="flex items-center justify-between">
+              <span>ADDRESS REUSE</span>
+              <span className="text-[var(--mf-stamp)] font-semibold">TOMBSTONED</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>OUTBOUND SEND (v1)</span>
+              <span className="font-semibold">DISABLED</span>
+            </div>
+          </div>
+        </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {mode !== 'reset' && (
-              <div>
-                <label htmlFor="auth-email" className="block text-xs font-medium mb-1">
-                  {t('authEmail')}
-                </label>
-                <input
-                  id="auth-email"
-                  type="email"
-                  required
-                  autoComplete="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className="mf-input w-full px-3 py-2 text-sm"
-                />
+        <p className="mf-mono text-[10px] text-[var(--mf-text-muted)] flex items-center gap-1.5">
+          <Lock className="h-3 w-3 text-[var(--mf-accent)]" />
+          Encryption at rest (server can read mail) · No ads · No trackers
+        </p>
+      </aside>
+
+      {/* Right auth desk */}
+      <div className="lg:col-span-7 flex flex-col">
+        <div className="flex items-center justify-between px-4 sm:px-8 h-14 border-b border-[var(--mf-border)] lg:border-b-0">
+          <div className="flex lg:hidden items-center gap-2">
+            <span className="h-7 w-7 rounded-md bg-[var(--mf-accent)] text-white dark:text-[#042423] grid place-items-center font-bold text-xs mf-mono">
+              MF
+            </span>
+            <span className="font-semibold tracking-tight">{t('appName')}</span>
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleLocale}
+              className="mf-btn-secondary px-2.5 py-1.5 rounded text-xs font-semibold"
+            >
+              {t('langToggle')}
+            </button>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="mf-btn-secondary p-1.5 rounded"
+              aria-label={theme === 'dark' ? t('themeLight') : t('themeDark')}
+            >
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 grid place-items-center p-4 sm:p-8">
+          <div className="mf-panel-accent w-full max-w-md p-6 sm:p-8">
+            <p className="mf-mono text-[10px] uppercase tracking-[0.16em] text-[var(--mf-accent)] mb-1.5">
+              {mode === 'login' ? 'AUTH / SIGN IN' : mode === 'register' ? 'AUTH / ONBOARD' : 'AUTH / RECOVERY'}
+            </p>
+            <h1 className="text-2xl font-semibold mf-display mb-5">
+              {mode === 'login' && t('authSignInTitle')}
+              {mode === 'register' && t('authRegisterTitle')}
+              {mode === 'forgot' && t('authForgotTitle')}
+              {mode === 'reset' && t('authResetTitle')}
+            </h1>
+
+            {error && (
+              <div
+                role="alert"
+                className="mb-4 p-3 rounded border border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300 text-xs mf-mono"
+              >
+                {error}
+              </div>
+            )}
+            {infoMsg && (
+              <div
+                role="status"
+                className="mb-4 p-3 rounded border border-teal-500/40 bg-teal-500/10 text-teal-800 dark:text-teal-200 text-xs"
+              >
+                {infoMsg}
               </div>
             )}
 
-            {(mode === 'login' || mode === 'register') && (
-              <div>
-                <label htmlFor="auth-password" className="block text-xs font-medium mb-1">
-                  {t('authPassword')}
-                </label>
-                <input
-                  id="auth-password"
-                  type="password"
-                  required
-                  minLength={mode === 'register' ? 12 : 1}
-                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="mf-input w-full px-3 py-2 text-sm"
-                />
-              </div>
-            )}
-
-            {mode === 'register' && (
-              <>
+            <form onSubmit={handleSubmit} className="space-y-4">
+              {mode !== 'reset' && (
                 <div>
-                  <label htmlFor="auth-display-name" className="block text-xs font-medium mb-1">
-                    Display name (optional)
+                  <label htmlFor="auth-email" className="block text-xs font-medium mb-1">
+                    {t('authEmail')}
                   </label>
                   <input
-                    id="auth-display-name"
-                    type="text"
-                    maxLength={120}
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
+                    id="auth-email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
                     className="mf-input w-full px-3 py-2 text-sm"
                   />
-                  <p className="text-xs text-[var(--mf-text-muted)] mt-1">{t('authRecoveryHint')}</p>
                 </div>
-                <div>
-                  <label htmlFor="auth-invite" className="block text-xs font-medium mb-1">
-                    {t('authInviteCode')}
-                  </label>
-                  <input
-                    id="auth-invite"
-                    type="text"
-                    required
-                    value={inviteCode}
-                    onChange={(e) => setInviteCode(e.target.value)}
-                    className="mf-input mf-mono w-full px-3 py-2 text-sm"
-                  />
-                </div>
-              </>
-            )}
+              )}
 
-            {mode === 'reset' && (
-              <>
+              {(mode === 'login' || mode === 'register') && (
                 <div>
-                  <label htmlFor="auth-token" className="block text-xs font-medium mb-1">
-                    {t('authResetToken')}
+                  <label htmlFor="auth-password" className="block text-xs font-medium mb-1">
+                    {t('authPassword')}
                   </label>
                   <input
-                    id="auth-token"
-                    type="text"
-                    required
-                    value={resetToken}
-                    onChange={(e) => setResetToken(e.target.value)}
-                    className="mf-input mf-mono w-full px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="auth-new-pass" className="block text-xs font-medium mb-1">
-                    {t('authNewPassword')}
-                  </label>
-                  <input
-                    id="auth-new-pass"
+                    id="auth-password"
                     type="password"
                     required
-                    minLength={10}
-                    autoComplete="new-password"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
+                    minLength={mode === 'register' ? 12 : 1}
+                    autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
                     className="mf-input w-full px-3 py-2 text-sm"
                   />
                 </div>
-              </>
-            )}
+              )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="mf-btn-primary w-full py-2.5 rounded-lg text-sm font-medium disabled:opacity-60"
-            >
-              {submitting
-                ? t('loading')
-                : mode === 'login'
-                  ? t('authSignInBtn')
-                  : mode === 'register'
-                    ? t('authRegisterBtn')
-                    : mode === 'forgot'
-                      ? t('authForgotBtn')
-                      : t('authResetBtn')}
-            </button>
-          </form>
+              {mode === 'register' && (
+                <>
+                  <div>
+                    <label htmlFor="auth-display-name" className="block text-xs font-medium mb-1">
+                      Display name (optional)
+                    </label>
+                    <input
+                      id="auth-display-name"
+                      type="text"
+                      maxLength={120}
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      className="mf-input w-full px-3 py-2 text-sm"
+                    />
+                    <p className="text-xs text-[var(--mf-text-muted)] mt-1">{t('authRecoveryHint')}</p>
+                  </div>
+                  <div>
+                    <label htmlFor="auth-invite" className="block text-xs font-medium mb-1">
+                      {t('authInviteCode')}
+                    </label>
+                    <input
+                      id="auth-invite"
+                      type="text"
+                      required
+                      value={inviteCode}
+                      onChange={(e) => setInviteCode(e.target.value)}
+                      className="mf-input mf-mono w-full px-3 py-2 text-sm"
+                    />
+                  </div>
+                </>
+              )}
 
-          <div className="mt-5 pt-4 border-t border-[var(--mf-border)] flex flex-wrap gap-x-4 gap-y-2 text-xs">
-            {mode !== 'login' && (
-              <button type="button" onClick={() => setMode('login')} className="text-[var(--mf-accent)] hover:underline">
-                {t('authSwitchLogin')}
+              {mode === 'reset' && (
+                <>
+                  <div>
+                    <label htmlFor="auth-token" className="block text-xs font-medium mb-1">
+                      {t('authResetToken')}
+                    </label>
+                    <input
+                      id="auth-token"
+                      type="text"
+                      required
+                      value={resetToken}
+                      onChange={(e) => setResetToken(e.target.value)}
+                      className="mf-input mf-mono w-full px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="auth-new-pass" className="block text-xs font-medium mb-1">
+                      {t('authNewPassword')}
+                    </label>
+                    <input
+                      id="auth-new-pass"
+                      type="password"
+                      required
+                      minLength={10}
+                      autoComplete="new-password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      className="mf-input w-full px-3 py-2 text-sm"
+                    />
+                  </div>
+                </>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="mf-btn-primary w-full py-2.5 rounded-md text-xs mf-mono uppercase tracking-widest font-semibold disabled:opacity-60"
+              >
+                {submitting
+                  ? t('loading')
+                  : mode === 'login'
+                    ? t('authSignInBtn')
+                    : mode === 'register'
+                      ? t('authRegisterBtn')
+                      : mode === 'forgot'
+                        ? t('authForgotBtn')
+                        : t('authResetBtn')}
               </button>
-            )}
-            {mode === 'login' && (
-              <>
-                <button type="button" onClick={() => setMode('register')} className="text-[var(--mf-accent)] hover:underline">
-                  {t('authSwitchRegister')}
+            </form>
+
+            <div className="mt-5 pt-4 border-t border-[var(--mf-border)] flex flex-wrap gap-x-4 gap-y-2 text-xs">
+              {mode !== 'login' && (
+                <button
+                  type="button"
+                  onClick={() => setMode('login')}
+                  className="text-[var(--mf-accent)] hover:underline"
+                >
+                  {t('authSwitchLogin')}
                 </button>
-                <button type="button" onClick={() => setMode('forgot')} className="text-[var(--mf-text-muted)] hover:underline">
-                  {t('authSwitchForgot')}
+              )}
+              {mode === 'login' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setMode('register')}
+                    className="text-[var(--mf-accent)] hover:underline"
+                  >
+                    {t('authSwitchRegister')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('forgot')}
+                    className="text-[var(--mf-text-muted)] hover:underline"
+                  >
+                    {t('authSwitchForgot')}
+                  </button>
+                </>
+              )}
+              {mode === 'forgot' && (
+                <button
+                  type="button"
+                  onClick={() => setMode('reset')}
+                  className="text-[var(--mf-text-muted)] hover:underline"
+                >
+                  {t('authResetTitle')}
                 </button>
-              </>
-            )}
-            {mode === 'forgot' && (
-              <button type="button" onClick={() => setMode('reset')} className="text-[var(--mf-text-muted)] hover:underline">
-                {t('authResetTitle')}
-              </button>
-            )}
+              )}
+            </div>
           </div>
         </div>
       </div>

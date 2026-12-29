@@ -2,34 +2,48 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* MailForge "Postal Observatory" Design System
+ * Light: Archival Porcelain | Dark: Observatory Obsidian
+ * Precision 1px hairlines, subtle dot-matrix canvas, tabular mono telemetry.
+ */
 :root {
   color-scheme: light;
-  --mf-bg: #f8fafc;
-  --mf-surface: #ffffff;
-  --mf-surface-muted: #f1f5f9;
-  --mf-border: #e2e8f0;
-  --mf-text: #0f172a;
-  --mf-text-muted: #475569;
-  --mf-accent: #0f766e;
-  --mf-accent-hover: #0d9488;
-  --mf-accent-soft: #ccfbf1;
-  --mf-danger: #dc2626;
-  --mf-warn: #d97706;
+  --mf-bg: #f4f1ea;
+  --mf-grid-dot: rgba(20, 24, 31, 0.085);
+  --mf-surface: #fcfbf8;
+  --mf-surface-muted: #ebe6dc;
+  --mf-border: #d8d1c3;
+  --mf-border-strong: #bfb6a4;
+  --mf-text: #14181f;
+  --mf-text-muted: #525b68;
+  --mf-accent: #0d6e6e;
+  --mf-accent-hover: #0a5757;
+  --mf-accent-soft: rgba(13, 110, 110, 0.11);
+  --mf-stamp: #b45309;
+  --mf-stamp-soft: rgba(180, 83, 9, 0.10);
+  --mf-danger: #b91c1c;
+  --mf-warn: #b45309;
+  --mf-ok: #047857;
 }
 
 .dark {
   color-scheme: dark;
-  --mf-bg: #09090b;
-  --mf-surface: #111114;
-  --mf-surface-muted: #18181b;
-  --mf-border: #27272a;
-  --mf-text: #f4f4f5;
-  --mf-text-muted: #a1a1aa;
-  --mf-accent: #14b8a6;
-  --mf-accent-hover: #2dd4bf;
-  --mf-accent-soft: rgba(20, 184, 166, 0.14);
+  --mf-bg: #080b10;
+  --mf-grid-dot: rgba(148, 163, 184, 0.09);
+  --mf-surface: #0e131b;
+  --mf-surface-muted: #151c27;
+  --mf-border: #222b3a;
+  --mf-border-strong: #334155;
+  --mf-text: #ece8df;
+  --mf-text-muted: #93a0b4;
+  --mf-accent: #2dd4bf;
+  --mf-accent-hover: #5eead4;
+  --mf-accent-soft: rgba(45, 212, 191, 0.13);
+  --mf-stamp: #f59e0b;
+  --mf-stamp-soft: rgba(245, 158, 11, 0.13);
   --mf-danger: #f87171;
   --mf-warn: #fbbf24;
+  --mf-ok: #34d399;
 }
 
 html,
@@ -44,9 +58,20 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+.mf-canvas {
+  background-color: var(--mf-bg);
+  background-image: radial-gradient(var(--mf-grid-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
 .mf-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   font-variant-numeric: tabular-nums;
+}
+
+.mf-display {
+  letter-spacing: -0.025em;
+  line-height: 1.1;
 }
 
 *:focus-visible {
@@ -54,45 +79,112 @@ body,
   outline-offset: 2px;
 }
 
+/* Crisp architectural panel — hairline border, zero generic blur shadows */
 .mf-card {
   background-color: var(--mf-surface);
   border: 1px solid var(--mf-border);
-  border-radius: 0.75rem;
+  border-radius: 0.5rem;
 }
 
+.mf-panel-accent {
+  background-color: var(--mf-surface);
+  border: 1px solid var(--mf-border);
+  border-radius: 0.5rem;
+  position: relative;
+}
+
+.mf-panel-accent::before {
+  content: "";
+  position: absolute;
+  inset: -1px auto -1px -1px;
+  width: 3px;
+  border-radius: 0.5rem 0 0 0.5rem;
+  background: var(--mf-accent);
+}
+
+/* Signature perforated postal stamp container for OTPs & seals */
+.mf-stamp {
+  background-color: var(--mf-stamp-soft);
+  border: 1px dashed var(--mf-stamp);
+  border-radius: 0.45rem;
+  position: relative;
+}
+
+.mf-stamp-seal {
+  background-color: var(--mf-accent-soft);
+  border: 1px dashed var(--mf-accent);
+  border-radius: 0.375rem;
+}
+
+/* Tactile architectural buttons */
 .mf-btn-primary {
   background-color: var(--mf-accent);
   color: #ffffff;
   border: 1px solid transparent;
-  transition: background-color 150ms ease, opacity 150ms ease;
+  transition: background-color 140ms ease, transform 100ms ease, opacity 140ms ease;
 }
 
 .dark .mf-btn-primary {
-  color: #042f2e;
+  color: #042423;
 }
 
 .mf-btn-primary:hover:not(:disabled) {
   background-color: var(--mf-accent-hover);
 }
 
+.mf-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
 .mf-btn-secondary {
-  background-color: var(--mf-surface-muted);
+  background-color: var(--mf-surface);
   color: var(--mf-text);
   border: 1px solid var(--mf-border);
-  transition: background-color 150ms ease, border-color 150ms ease;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .mf-btn-secondary:hover:not(:disabled) {
-  border-color: var(--mf-text-muted);
+  background-color: var(--mf-surface-muted);
+  border-color: var(--mf-border-strong);
 }
 
 .mf-input {
   background-color: var(--mf-surface);
   color: var(--mf-text);
   border: 1px solid var(--mf-border);
-  border-radius: 0.5rem;
+  border-radius: 0.375rem;
+  transition: border-color 140ms ease;
+}
+
+.mf-input:hover {
+  border-color: var(--mf-border-strong);
 }
 
 .mf-input::placeholder {
   color: var(--mf-text-muted);
+}
+
+/* Radar live-pulse indicator */
+@keyframes mf-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.88); }
+}
+
+.mf-pulse {
+  animation: mf-pulse 2.2s ease-in-out infinite;
+}
+
+/* Scrollbar polish */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--mf-border-strong);
+  border-radius: 999px;
 }
