@@ -109,3 +109,76 @@ test("verifyWebhookSignature validates Standard Webhooks HMAC-SHA256 headers", a
         false,
     );
 });
+
+test("error detail survives non-JSON bodies; config validated; IDs quoted", async () => {
+    assert.throws(
+        () => new MailForgeClient({ baseUrl: "https://api.example.com", apiKey: "  " }),
+        /apiKey is required/,
+    );
+    const seen = [];
+    const client = new MailForgeClient({
+        baseUrl: "https://api.example.com",
+        apiKey: "mf_live_demo",
+        fetchImpl: async (url) => {
+            seen.push(url);
+            return new Response("plain text failure detail", { status: 502 });
+        },
+    });
+    await assert.rejects(
+        () => client.getUsage(),
+        (err) =>
+            err instanceof MailForgeAPIError &&
+            err.statusCode === 502 &&
+            err.detail === "plain text failure detail",
+    );
+    await assert.rejects(() => client.waitForOtp("../../aliases", 5));
+    assert.ok(seen[1].includes("/api/v1/temporary-inboxes/..%2F..%2Faliases/wait"));
+});
+
+test("verifyWebhookSignature fails closed on malformed whsec_ secret", async () => {
+    assert.equal(
+        await verifyWebhookSignature({
+            secret: "whsec_!!!not-base64!!!",
+            payload: "{}",
+            webhookId: "msg_1",
+            webhookTimestamp: "1766830000",
+            webhookSignature: "v1,abc",
+            nowSeconds: 1766830000,
+        }),
+        false,
+    );
+});
+
+test("additional endpoint parity uses Core paths", async () => {
+    const calls = [];
+    const client = new MailForgeClient({
+        baseUrl: "https://api.example.com",
+        apiKey: "mf_live_demo",
+        fetchImpl: async (url, init) => {
+            calls.push(`${init.method} ${new URL(url).pathname}`);
+            if (url.includes("/api/v1/otps")) {
+                return new Response(
+                    JSON.stringify({ items: [{ detected: true, code: "111222" }] }),
+                    { status: 200 },
+                );
+            }
+            if (url.endsWith("/rotate-secret")) {
+                return new Response(
+                    JSON.stringify({ id: "wh-1", signing_secret: "whsec_new" }),
+                    { status: 200 },
+                );
+            }
+            return new Response(JSON.stringify({ items: [] }), { status: 200 });
+        },
+    });
+    assert.equal((await client.listOtps({ status: "confirmed" }))[0].code, "111222");
+    assert.equal((await client.rotateWebhookSecret("wh-1")).signing_secret, "whsec_new");
+    await client.updateMessage("m1", { is_read: true });
+    await client.deleteWebhook("wh-1");
+    await client.deleteApiKey("k1");
+    await client.listApiKeys();
+    assert.ok(calls.includes("PATCH /api/v1/messages/m1"));
+    assert.ok(calls.includes("DELETE /api/v1/webhooks/wh-1"));
+    assert.ok(calls.includes("DELETE /api/v1/api-keys/k1"));
+    assert.ok(calls.includes("GET /api/v1/api-keys"));
+});

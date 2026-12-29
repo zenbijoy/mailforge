@@ -6,7 +6,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mailforge.audit import log_event
@@ -15,6 +15,7 @@ from mailforge.models import (
     EmailAlias,
     EmailMessageMetadata,
     InboundReceipt,
+    Mailbox,
     OutboxEvent,
     UsageRecord,
     Webhook,
@@ -36,6 +37,21 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+async def _decrement_storage(db: AsyncSession, per_mailbox: dict[object, int]) -> None:
+    for mailbox_id, freed in per_mailbox.items():
+        if freed:
+            await db.execute(
+                update(Mailbox)
+                .where(Mailbox.id == mailbox_id)
+                .values(
+                    storage_used_bytes=case(
+                        (Mailbox.storage_used_bytes > freed, Mailbox.storage_used_bytes - freed),
+                        else_=0,
+                    )
+                )
+            )
 
 
 async def purge_expired_temp_inboxes(
@@ -85,9 +101,20 @@ async def purge_expired_temp_inboxes(
                     reason="expired",
                 )
             )
+        freed_rows = (
+            await db.execute(
+                select(
+                    EmailMessageMetadata.mailbox_id,
+                    func.coalesce(func.sum(EmailMessageMetadata.size_bytes), 0),
+                )
+                .where(EmailMessageMetadata.alias_id == alias.id)
+                .group_by(EmailMessageMetadata.mailbox_id)
+            )
+        ).all()
         await db.execute(
             delete(EmailMessageMetadata).where(EmailMessageMetadata.alias_id == alias.id)
         )
+        await _decrement_storage(db, {mid: int(total) for mid, total in freed_rows})
         alias.status = "expired"
 
     await db.flush()
@@ -107,12 +134,26 @@ async def run_retention_cleanup(
     mail_cutoff = ref - timedelta(days=trash_spam_days)
     receipt_cutoff = ref - timedelta(days=receipt_days)
 
+    freed_rows = (
+        await db.execute(
+            select(
+                EmailMessageMetadata.mailbox_id,
+                func.coalesce(func.sum(EmailMessageMetadata.size_bytes), 0),
+            )
+            .where(
+                (EmailMessageMetadata.is_trash.is_(True) | EmailMessageMetadata.is_spam.is_(True)),
+                EmailMessageMetadata.received_at < mail_cutoff,
+            )
+            .group_by(EmailMessageMetadata.mailbox_id)
+        )
+    ).all()
     mail_res = await db.execute(
         delete(EmailMessageMetadata).where(
             (EmailMessageMetadata.is_trash.is_(True) | EmailMessageMetadata.is_spam.is_(True)),
             EmailMessageMetadata.received_at < mail_cutoff,
         )
     )
+    await _decrement_storage(db, {mid: int(total) for mid, total in freed_rows})
     receipt_res = await db.execute(
         delete(InboundReceipt).where(InboundReceipt.created_at < receipt_cutoff)
     )
@@ -164,7 +205,10 @@ async def dispatch_pending_outbox(
         matching = [
             h
             for h in hooks
-            if not h.events_json or event.event_type in h.events_json or "*" in h.events_json
+            if not h.events_json
+            or event.event_type in h.events_json
+            or "*" in h.events_json
+            or (event.event_type == "otp.detected" and "message.received" in h.events_json)
         ]
         for hook in matching:
             delivery = WebhookDelivery(
@@ -253,10 +297,14 @@ async def rollup_daily_usage(
 ) -> int:
     """Compute per-user message counts for a UTC day period."""
     day_key = period_key or datetime.now(UTC).strftime("%Y-%m-%d")
-    rows = (await db.execute(select(EmailMessageMetadata.user_id))).scalars().all()
-    counts: dict[Any, int] = {}
-    for uid in rows:
-        counts[uid] = counts.get(uid, 0) + 1
+    rows = (
+        await db.execute(
+            select(EmailMessageMetadata.user_id, func.count(EmailMessageMetadata.id)).group_by(
+                EmailMessageMetadata.user_id
+            )
+        )
+    ).all()
+    counts: dict[Any, int] = {uid: int(total) for uid, total in rows}
     for uid, total in counts.items():
         rec = (
             await db.execute(

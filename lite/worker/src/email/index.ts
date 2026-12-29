@@ -9,7 +9,7 @@ import { remove_attachment_if_need } from "./check_attachment";
 import { extractEmailInfo } from "../mail_ai_processing/ai_extract";
 import { getWebPushAddressId, sendWebPush } from "./web_push";
 import { storeRawMail } from "./storage";
-import { evaluateInboundRecipient, LITE_MAX_RAW_EMAIL_BYTES } from "../utils/address_policy";
+import { evaluateInboundRecipient, LITE_MAX_RAW_EMAIL_BYTES, readStreamBytesCapped } from "../utils/address_policy";
 
 
 async function receiveEmail(
@@ -59,13 +59,15 @@ async function receiveEmail(
         console.log(`Reject message from ${message.from} to ${toAddress}`);
         return;
     }
-    const rawEmail = await new Response(message.raw).text();
-    const rawEmailBytes = new TextEncoder().encode(rawEmail).byteLength;
-    if (rawEmailBytes > LITE_MAX_RAW_EMAIL_BYTES) {
+    // Capped stream read: never buffer an unbounded body and measure it
+    // afterwards; rawSize alone is not trusted as the size proof.
+    const rawBytes = await readStreamBytesCapped(message.raw, LITE_MAX_RAW_EMAIL_BYTES);
+    if (rawBytes === null) {
         message.setReject("Message too large");
-        console.log(`Reject oversized message body (${rawEmailBytes} bytes)`);
+        console.log("Reject oversized message body (stream exceeded cap)");
         return;
     }
+    const rawEmail = new TextDecoder().decode(rawBytes);
     const parsedEmailContext: ParsedEmailContext = {
         rawEmail: rawEmail
     };

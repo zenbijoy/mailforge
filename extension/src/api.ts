@@ -9,6 +9,7 @@ export interface CreatedAliasRecord {
   kind: 'permanent' | 'temporary'
   note?: string
   createdAt: string
+  expiresAt?: string | null
 }
 
 export interface CreateAliasRequestPayload {
@@ -51,12 +52,31 @@ export function validateBaseUrl(rawUrl: string): string {
   if (!isHttps && !isLocalHttp) {
     throw new Error('Base URL must use HTTPS (HTTP is allowed only for localhost/127.0.0.1).')
   }
-  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '')
+  // Accept a pasted API root ("https://host/api/v1") without doubling the
+  // prefix when posting to /api/v1/aliases.
+  const path = parsed.pathname.replace(/\/+$/, '').replace(/\/api\/v1$/, '')
+  return `${parsed.origin}${path}`
+}
+
+/**
+ * Match pattern for the exact origin the user configured, for use with
+ * chrome.permissions.request (optional host permission, granted per-origin
+ * by the user — never a blanket <all_urls>).
+ */
+export function originPatternForBaseUrl(rawUrl: string): string {
+  const base = validateBaseUrl(rawUrl)
+  const parsed = new URL(base)
+  return `${parsed.protocol}//${parsed.host}/*`
 }
 
 export function validateApiKey(rawKey: string): string {
   const trimmed = rawKey.trim()
-  if (!trimmed || !trimmed.startsWith('mf_live_') || trimmed.length < 16) {
+  if (
+    !trimmed ||
+    !trimmed.startsWith('mf_live_') ||
+    trimmed.length < 16 ||
+    !/^mf_live_[A-Za-z0-9_-]+$/.test(trimmed)
+  ) {
     throw new Error('Enter a valid scoped API key starting with mf_live_.')
   }
   return trimmed
@@ -114,8 +134,12 @@ export function parseProblemError(
 ): string {
   if (contentType.includes('application/problem+json') || contentType.includes('application/json')) {
     try {
-      const parsed = JSON.parse(bodyText) as { detail?: string; title?: string }
-      if (parsed.detail) return String(parsed.detail)
+      const parsed = JSON.parse(bodyText) as { detail?: unknown; title?: string }
+      if (typeof parsed.detail === 'string' && parsed.detail) return parsed.detail
+      if (Array.isArray(parsed.detail)) {
+        const first = parsed.detail[0] as { msg?: unknown } | undefined
+        if (first && typeof first.msg === 'string') return first.msg
+      }
       if (parsed.title) return String(parsed.title)
     } catch {
       // Fallback to HTTP status below.
@@ -139,16 +163,27 @@ async function postJson<T>(
 ): Promise<T> {
   const baseUrl = validateBaseUrl(config.baseUrl)
   const apiKey = validateApiKey(config.apiKey)
-  const response = await fetchImpl(`${baseUrl}${path}`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      Accept: 'application/json, application/problem+json',
-      'Content-Type': 'application/json',
-      'Idempotency-Key': makeIdempotencyKey(),
-    },
-    body: JSON.stringify(payload),
-  })
+  let response: Response
+  try {
+    response = await fetchImpl(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json, application/problem+json',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': makeIdempotencyKey(),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15_000),
+    })
+  } catch (err) {
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new Error('Request timed out after 15s. Check the Base URL and your connection.')
+    }
+    throw new Error(
+      'Could not reach the MailForge server. Check the Base URL, your connection, and that host access was granted.',
+    )
+  }
 
   if (!response.ok) {
     const bodyText = await response.text().catch(() => '')
@@ -162,7 +197,17 @@ async function postJson<T>(
     throw new Error(message.replaceAll(apiKey, '[REDACTED]'))
   }
 
-  return (await response.json()) as T
+  let data: unknown
+  try {
+    data = await response.json()
+  } catch {
+    throw new Error('Server returned a non-JSON response. Check the Base URL.')
+  }
+  const record = data as Partial<ApiResponseAlias> | null
+  if (!record || typeof record.id !== 'string' || typeof record.address !== 'string') {
+    throw new Error('Server response did not include an alias address. Check the Base URL.')
+  }
+  return data as T
 }
 
 export async function createRandomAlias(options: {
@@ -183,6 +228,7 @@ export async function createRandomAlias(options: {
     kind: 'permanent',
     note: options.hostname,
     createdAt: new Date().toISOString(),
+    expiresAt: data.expires_at ?? null,
   }
 }
 
@@ -208,5 +254,6 @@ export async function createTempInbox24h(options: {
     kind: 'temporary',
     note: options.hostname,
     createdAt: new Date().toISOString(),
+    expiresAt: data.expires_at ?? null,
   }
 }

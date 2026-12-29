@@ -222,4 +222,34 @@ describe('polling-policy', () => {
     expect(computeBackoffInterval(0, DEFAULT_POLLING_STEPS_MS, 0.1, () => 1)).toBe(33_000)
     expect(computeBackoffInterval(99, DEFAULT_POLLING_STEPS_MS, 0.1, () => 1)).toBe(264_000)
   })
+
+  it('sanitizes invalid steps/jitter instead of scheduling a tight loop', () => {
+    expect(computeBackoffInterval(0, [Number.NaN], 0, () => 0.5)).toBe(30_000)
+    expect(computeBackoffInterval(0, [0], 0, () => 0.5)).toBe(30_000)
+    expect(computeBackoffInterval(0, [-5], 0, () => 0.5)).toBe(30_000)
+    expect(computeBackoffInterval(Number.NaN, DEFAULT_POLLING_STEPS_MS, Number.NaN, () => Number.NaN))
+      .toBe(30_000)
+  })
+
+  it('manual refresh during an in-flight poll is not overwritten when it resolves', async () => {
+    let resolvePoll: (value: boolean) => void = () => {}
+    const onPoll = vi.fn(() => new Promise<boolean>((resolve) => { resolvePoll = resolve }))
+    const controller = createPollingController({
+      onPoll,
+      jitterRatio: 0,
+      idlePauseMs: 0,
+    })
+
+    controller.start()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(onPoll).toHaveBeenCalledTimes(1)
+
+    controller.recordManualRefresh(false)
+    expect(controller.getSnapshot().stepIndex).toBe(0)
+    resolvePoll(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(controller.getSnapshot().stepIndex).toBe(0)
+
+    controller.stop()
+  })
 })

@@ -9,7 +9,7 @@ import type { EmailMessageDetail, OtpInfo } from '../../types'
 const t = (key: Parameters<typeof translate>[1]) => translate('en', key)
 
 describe('dashboard security & OTP UI smoke tests', () => {
-  it('renders MessageDetailPage with strict empty iframe sandbox (zero allow-scripts) and OTP banner', () => {
+  it('renders MessageDetailPage with inert iframe sandbox (zero allow-scripts) and OTP banner', () => {
     const msg: EmailMessageDetail = {
       id: 'msg-1',
       alias_id: 'alias-1',
@@ -71,8 +71,13 @@ describe('dashboard security & OTP UI smoke tests', () => {
 
     const iframe = screen.getByTitle('Your verification code')
     expect(iframe.tagName).toBe('IFRAME')
-    expect(iframe.getAttribute('sandbox')).toBe('')
+    // User-clicked links may open in a new tab; the frame itself must stay
+    // scriptless and origin-isolated.
+    expect(iframe.getAttribute('sandbox')).toBe(
+      'allow-popups allow-popups-to-escape-sandbox',
+    )
     expect(iframe.getAttribute('sandbox')).not.toContain('allow-scripts')
+    expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
     expect(iframe.getAttribute('srcdoc')).not.toContain('<script')
     expect(iframe.getAttribute('srcdoc')).not.toContain('https://tracker.example/p.png')
   })

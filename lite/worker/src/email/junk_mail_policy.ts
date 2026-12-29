@@ -39,6 +39,9 @@ const trackAuthenticationResult = (
 
     // SPF and DKIM neutral are absent-equivalent under RFC 7208 and RFC 8601.
     if (result === "none" || ((method === "spf" || method === "dkim") && result === "neutral")) return;
+    // A temporary DNS/lookup error is not evidence of junk; rejecting on
+    // temperror permanently bounces legitimate mail for a transient fault.
+    if (result === "temperror") return;
 
     existing.add(method);
     if (result === "pass") {
@@ -54,12 +57,20 @@ export const isJunkMailByHeaders = (
     const passed = new Set<string>();
     const existing = new Set<string>();
 
+    // Only the topmost Authentication-Results / Received-SPF headers are
+    // trustworthy: the receiving MTA prepends its own, so any later copy
+    // was supplied by the sender and could forge spf/dkim/dmarc=pass to
+    // cancel out a real fail recorded above it.
+    let seenAuthenticationResults = false;
+    let seenReceivedSpf = false;
     for (const header of headers) {
         const key = header["key"]?.toLowerCase();
         const value = header["value"];
         if (!key || !value) continue;
 
         if (key === "received-spf") {
+            if (seenReceivedSpf) continue;
+            seenReceivedSpf = true;
             const result = value.match(/^[ \t]*([a-z][a-z0-9_-]*)/i)?.[1]?.toLowerCase();
             if (!result || !receivedSpfResults.has(result)) continue;
             trackAuthenticationResult("spf", result, existing, passed);
@@ -67,6 +78,8 @@ export const isJunkMailByHeaders = (
         }
 
         if (key !== "authentication-results") continue;
+        if (seenAuthenticationResults) continue;
+        seenAuthenticationResults = true;
 
         for (const { method, result, version } of parseAuthenticationResults(value)) {
             if (method !== "spf" && method !== "dkim" && method !== "dmarc") continue;

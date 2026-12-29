@@ -1,9 +1,10 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Flame, Plus, ShieldAlert, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import { mailforgeApi } from '../lib/api'
 import type { I18nKey } from '../lib/i18n'
 import type { EmailAlias, SenderRule } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface AliasesPageProps {
   t: (key: I18nKey) => string
@@ -23,18 +24,45 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
   const [rulePattern, setRulePattern] = useState('')
   const [ruleAction, setRuleAction] = useState<SenderRule['action']>('spam')
   const [rulePriority, setRulePriority] = useState(100)
+  const [loadError, setLoadError] = useState(false)
+  const [rulesLoading, setRulesLoading] = useState(false)
+  const closeRulesRef = useRef<HTMLButtonElement>(null)
 
   const load = async () => {
     setLoading(true)
+    setLoadError(false)
     try {
       const res = await mailforgeApi.listAliases({ kind: 'permanent', q: search.trim() || undefined })
       setAliases(res.items)
     } catch {
-      // Offline banner shows connectivity state
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
   }
+
+  const openRules = async (alias: EmailAlias) => {
+    setRulesAlias({ ...alias, rules: alias.rules ?? [] })
+    setRulesLoading(true)
+    try {
+      const rules = await mailforgeApi.listSenderRules(alias.id)
+      setRulesAlias((prev) => (prev && prev.id === alias.id ? { ...prev, rules } : prev))
+    } catch (err) {
+      onToast('error', 'Failed to load sender rules', err instanceof Error ? err.message : undefined)
+    } finally {
+      setRulesLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!rulesAlias) return
+    closeRulesRef.current?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRulesAlias(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [rulesAlias?.id])
 
   useEffect(() => {
     void load()
@@ -70,7 +98,7 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
     if (!window.confirm(t('aliasBurnConfirm'))) return
     try {
       const res = await mailforgeApi.burnAlias(alias.id, true)
-      onToast('success', 'Alias burned & tombstoned', res.replacement ? `Replacement: ${res.replacement.address}` : res.burned.address)
+      onToast('success', 'Alias burned & tombstoned', res.replacement ? `Replacement: ${res.replacement.address}` : alias.address)
       await load()
     } catch (err) {
       onToast('error', 'Burn failed', err instanceof Error ? err.message : undefined)
@@ -115,14 +143,16 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Filter aliases…"
+          aria-label="Filter aliases"
           className="mf-input px-3 py-1.5 text-sm"
         />
       </div>
 
       <form onSubmit={handleCreate} className="mf-card p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
         <div className="md:col-span-3">
-          <label className="block text-xs font-medium mb-1">Mode</label>
+          <label htmlFor="alias-mode" className="block text-xs font-medium mb-1">Mode</label>
           <select
+            id="alias-mode"
             value={mode}
             onChange={(e) => setMode(e.target.value as 'random' | 'custom')}
             className="mf-input w-full px-3 py-2 text-sm"
@@ -133,8 +163,9 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
         </div>
         {mode === 'custom' && (
           <div className="md:col-span-3">
-            <label className="block text-xs font-medium mb-1">Local-part</label>
+            <label htmlFor="alias-local-part" className="block text-xs font-medium mb-1">Local-part</label>
             <input
+              id="alias-local-part"
               type="text"
               required
               pattern="[a-zA-Z0-9._-]+"
@@ -146,8 +177,9 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
           </div>
         )}
         <div className={mode === 'custom' ? 'md:col-span-4' : 'md:col-span-7'}>
-          <label className="block text-xs font-medium mb-1">{t('aliasNotes')}</label>
+          <label htmlFor="alias-notes" className="block text-xs font-medium mb-1">{t('aliasNotes')}</label>
           <input
+            id="alias-notes"
             type="text"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
@@ -162,6 +194,9 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
         </div>
       </form>
 
+      {loadError && !loading ? (
+        <LoadError message={t('loadFailed')} retryLabel={t('retry')} onRetry={() => void load()} />
+      ) : (
       <div className="mf-card overflow-hidden">
         {loading ? (
           <div className="p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
@@ -185,14 +220,15 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
                     )}
                   </div>
                   <p className="text-xs text-[var(--mf-text-muted)] mt-1">
-                    {alias.notes || 'No notes'} · {alias.message_count} messages
+                    {alias.notes || 'No notes'}
+                    {alias.message_count !== null ? ` · ${alias.message_count} messages` : ''}
                     {alias.first_sender_domain ? ` · first sender: ${alias.first_sender_domain}` : ''}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setRulesAlias(alias)}
+                    onClick={() => void openRules(alias)}
                     className="mf-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" /> {t('aliasRulesBtn')}
@@ -221,17 +257,18 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
           </ul>
         )}
       </div>
+      )}
 
       {/* Sender Rules Modal */}
       {rulesAlias && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50" role="dialog" aria-modal="true">
-          <div className="mf-card w-full max-w-lg p-5 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50" role="dialog" aria-modal="true" aria-labelledby="rules-title" onClick={() => setRulesAlias(null)}>
+          <div className="mf-card w-full max-w-lg p-5 space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-base font-semibold">{t('aliasRulesBtn')}</h2>
+                <h2 id="rules-title" className="text-base font-semibold">{t('aliasRulesBtn')}</h2>
                 <p className="text-xs mf-mono text-[var(--mf-text-muted)]">{rulesAlias.address}</p>
               </div>
-              <button type="button" onClick={() => setRulesAlias(null)} aria-label={t('close')}>
+              <button ref={closeRulesRef} type="button" onClick={() => setRulesAlias(null)} aria-label={t('close')}>
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -281,7 +318,9 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
             </form>
 
             <ul className="divide-y divide-[var(--mf-border)] max-h-52 overflow-y-auto">
-              {(rulesAlias.rules ?? []).length === 0 ? (
+              {rulesLoading ? (
+                <li className="py-4 text-xs text-center text-[var(--mf-text-muted)]">{t('loading')}</li>
+              ) : (rulesAlias.rules ?? []).length === 0 ? (
                 <li className="py-4 text-xs text-center text-[var(--mf-text-muted)]">No sender rules configured.</li>
               ) : (
                 (rulesAlias.rules ?? []).map((r) => (

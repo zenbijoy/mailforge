@@ -29,11 +29,18 @@ export const generateRandomName = (c: Context<HonoCustomType>): string => {
         1
     );
 
-    // Build full name recursively until minimum length is reached
-    const buildName = (currentName: string = ""): string => {
-        return currentName.length >= minLength
-            ? currentName
-            : buildName(currentName + Math.random().toString(36).substring(2, 15));
+    // CSPRNG: random addresses must not be predictable (Math.random
+    // output can be reconstructed from observed values).
+    const charset = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const buildName = (): string => {
+        const length = Math.max(minLength, 12);
+        const bytes = crypto.getRandomValues(new Uint8Array(length * 2));
+        let name = "";
+        for (const byte of bytes) {
+            if (byte < 252) name += charset.charAt(byte % charset.length);
+            if (name.length >= length) break;
+        }
+        return name.padEnd(length, "0").slice(0, length);
     };
 
     const MAX_RANDOM_NAME_ATTEMPTS = 20;
@@ -53,11 +60,13 @@ export const generateRandomSubdomain = (c: Context<HonoCustomType>): string => {
         Math.max(getIntValue(c.env.RANDOM_SUBDOMAIN_LENGTH, DEFAULT_RANDOM_SUBDOMAIN_LENGTH), 1),
         63
     );
+    const bytes = crypto.getRandomValues(new Uint8Array(length * 2));
     let subdomain = "";
-    for (let i = 0; i < length; i++) {
-        subdomain += charset.charAt(Math.floor(Math.random() * charset.length));
+    for (const byte of bytes) {
+        if (byte < 252) subdomain += charset.charAt(byte % charset.length);
+        if (subdomain.length >= length) break;
     }
-    return subdomain;
+    return subdomain.padEnd(length, "0").slice(0, length);
 }
 
 export const allowRandomSubdomainForDomain = (

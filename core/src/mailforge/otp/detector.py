@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -223,7 +224,9 @@ _GROUPED_CODE_RE = re.compile(
     r"(?<![\d+])(?:(\d{3})[ -](\d{3})|(\d{4})[ -](\d{4})|(\d{2}) (\d{2}) (\d{2}))(?![\d-])"
 )
 _PLAIN_NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d{4,10})(?![A-Za-z0-9])")
-_ALPHANUM_CODE_RE = re.compile(r"(?<![A-Za-z0-9/_-])([A-Z0-9]{6,8})(?![A-Za-z0-9/_-])")
+_ALPHANUM_CODE_RE = re.compile(r"(?<![A-Za-z0-9/_-])([A-Za-z0-9]{6,8})(?![A-Za-z0-9/_-])")
+# Single-space separated digits, e.g. "1 2 3 4 5 6" (common in SMS-style mail).
+_SPACED_DIGITS_RE = re.compile(r"(?<![\d])\d(?: \d){3,7}(?![\d])")
 
 _NON_CODE_ALPHANUM_BLOCKLIST = frozenset(
     {
@@ -370,11 +373,15 @@ def extract_verification_links(
     return found
 
 
+_KEYWORD_PATTERNS: dict[tuple[str, ...], re.Pattern[str]] = {}
+
+
 def _has_keyword(text_lower: str, keywords: tuple[str, ...]) -> bool:
-    for kw in keywords:
-        if kw in text_lower:
-            return True
-    return False
+    pattern = _KEYWORD_PATTERNS.get(keywords)
+    if pattern is None:
+        pattern = re.compile("|".join(re.escape(kw) for kw in keywords))
+        _KEYWORD_PATTERNS[keywords] = pattern
+    return pattern.search(text_lower) is not None
 
 
 def _has_keyword_word(text_lower: str, keywords: tuple[str, ...]) -> bool:
@@ -394,15 +401,29 @@ def _collect_candidates(
 ) -> list[tuple[str, int, int, str]]:
     """Return `(normalized_code, start, end, kind)` candidates from `text`."""
     candidates: list[tuple[str, int, int, str]] = []
-    occupied: list[tuple[int, int]] = []
+    occupied: list[tuple[int, int]] = []  # kept sorted by start
 
     def _overlaps(start: int, end: int) -> bool:
-        return any(not (end <= s or start >= e) for s, e in occupied)
+        # Only neighbours in start order can overlap; a linear scan here
+        # made candidate collection quadratic on number-dense mail.
+        idx = bisect.bisect_right(occupied, (start, end))
+        if idx > 0 and occupied[idx - 1][1] > start:
+            return True
+        return idx < len(occupied) and occupied[idx][0] < end
+
+    def _add(code: str, start: int, end: int, kind: str) -> None:
+        candidates.append((code, start, end, kind))
+        bisect.insort(occupied, (start, end))
 
     for m in _PREFIX_CODE_RE.finditer(text):
         start, end = m.span()
-        candidates.append((m.group(0), start, end, f"{source}:prefix"))
-        occupied.append((start, end))
+        _add(m.group(0), start, end, f"{source}:prefix")
+
+    for m in _SPACED_DIGITS_RE.finditer(text):
+        start, end = m.span()
+        if _overlaps(start, end):
+            continue
+        _add(m.group(0).replace(" ", ""), start, end, f"{source}:grouped")
 
     for m in _GROUPED_CODE_RE.finditer(text):
         start, end = m.span()
@@ -413,27 +434,24 @@ def _collect_candidates(
         # Skip common US/CA phone formats like 555-1234 (7 digits) or 415 555 0199
         if _PHONE_US_PAREN_RE.search(text[max(0, start - 6) : end + 2]):
             continue
-        candidates.append((compact, start, end, f"{source}:grouped"))
-        occupied.append((start, end))
+        _add(compact, start, end, f"{source}:grouped")
 
     for m in _PLAIN_NUM_RE.finditer(text):
         start, end = m.span()
         if _overlaps(start, end):
             continue
-        candidates.append((m.group(1), start, end, f"{source}:numeric"))
-        occupied.append((start, end))
+        _add(m.group(1), start, end, f"{source}:numeric")
 
     for m in _ALPHANUM_CODE_RE.finditer(text):
         start, end = m.span()
         if _overlaps(start, end):
             continue
         token = m.group(1)
-        if not (any(c.isdigit() for c in token) and any("A" <= c <= "Z" for c in token)):
+        if not (any(c.isdigit() for c in token) and any(c.isalpha() for c in token)):
             continue
-        if token in _NON_CODE_ALPHANUM_BLOCKLIST or _ALPHANUM_PREFIX_TRAP_RE.match(token):
+        if token.upper() in _NON_CODE_ALPHANUM_BLOCKLIST or _ALPHANUM_PREFIX_TRAP_RE.match(token):
             continue
-        candidates.append((token, start, end, f"{source}:alphanum"))
-        occupied.append((start, end))
+        _add(token, start, end, f"{source}:alphanum")
 
     return candidates
 
@@ -443,10 +461,31 @@ def _is_standalone_line(text: str, start: int, end: int) -> bool:
     line_end = text.find("\n", end)
     if line_end < 0:
         line_end = len(text)
+    if line_end - line_start > 64:
+        # A standalone code line is short; avoid slicing/scanning huge
+        # single-line bodies for every candidate.
+        return False
     line = text[line_start:line_end].strip()
     snippet = text[start:end].strip()
     cleaned_line = line.strip("*:[]()\"'` ")
     return cleaned_line == snippet
+
+
+@dataclass(frozen=True, slots=True)
+class _DocContext:
+    """Document-level keyword flags, computed once per message.
+
+    Recomputing these per candidate (keyword scans over the whole body)
+    made detection quadratic: a 144 KB number-dense body took >200 s.
+    """
+
+    has_strong_doc: bool
+    has_weak_doc: bool
+    has_strong_subj: bool
+    has_weak_subj: bool
+    has_expiry_cue: bool
+    has_security_cue: bool
+    has_promo_trap: bool
 
 
 def _score_candidate(
@@ -456,8 +495,7 @@ def _score_candidate(
     kind: str,
     text: str,
     *,
-    subject_lower: str,
-    full_lower: str,
+    doc: _DocContext,
     emphasized_set: set[str],
     sender_has_otp_history: bool,
 ) -> tuple[float, tuple[str, ...]]:
@@ -474,14 +512,16 @@ def _score_candidate(
     line_end = text.find("\n", end)
     if line_end < 0:
         line_end = len(text)
-    line_text = text[line_start:line_end]
+    # Cap the line window: trap checks only need local context, and a
+    # single-line 100 KB+ body otherwise makes scoring quadratic.
+    line_text = text[max(line_start, start - 200) : min(line_end, end + 200)]
     prev_line_start = text.rfind("\n", 0, max(0, line_start - 1)) + 1 if line_start > 0 else 0
-    prev_line_lower = text[prev_line_start:line_start].lower()
+    prev_line_lower = text[max(prev_line_start, line_start - 200) : line_start].lower()
 
-    has_strong_doc = _has_keyword(full_lower, _STRONG_OTP_KEYWORDS)
-    has_weak_doc = _has_keyword_word(full_lower, _WEAK_OTP_KEYWORDS)
-    has_strong_subj = _has_keyword(subject_lower, _STRONG_OTP_KEYWORDS)
-    has_weak_subj = _has_keyword_word(subject_lower, _WEAK_OTP_KEYWORDS)
+    has_strong_doc = doc.has_strong_doc
+    has_weak_doc = doc.has_weak_doc
+    has_strong_subj = doc.has_strong_subj
+    has_weak_subj = doc.has_weak_subj
     has_strong_near = _has_keyword(window_lower, _STRONG_OTP_KEYWORDS) or _has_keyword(
         prev_line_lower, _STRONG_OTP_KEYWORDS
     )
@@ -558,10 +598,10 @@ def _score_candidate(
             signals.append("len_9_plus_penalty")
 
     # Supporting expiry & security cues
-    if _has_keyword(full_lower, _EXPIRY_CUES):
+    if doc.has_expiry_cue:
         score += 0.06
         signals.append("expiry_cue")
-    if _has_keyword(full_lower, _SECURITY_CUES):
+    if doc.has_security_cue:
         score += 0.06
         signals.append("security_cue")
     if sender_has_otp_history:
@@ -641,7 +681,7 @@ def _score_candidate(
 
     # Promo / coupon / marketing codes must not confirm as OTPs
     if _TRAP_PROMO_RE.search(before_local) or (
-        _TRAP_PROMO_RE.search(full_lower) and not has_strong_near and not has_strong_subj
+        doc.has_promo_trap and not has_strong_near and not has_strong_subj
     ):
         score -= 0.80
         signals.append("trap_promo")
@@ -693,6 +733,15 @@ def extract_otp(
     best_code: str | None = None
     best_signals: tuple[str, ...] = ()
 
+    doc = _DocContext(
+        has_strong_doc=_has_keyword(full_lower, _STRONG_OTP_KEYWORDS),
+        has_weak_doc=_has_keyword_word(full_lower, _WEAK_OTP_KEYWORDS),
+        has_strong_subj=_has_keyword(subject_lower, _STRONG_OTP_KEYWORDS),
+        has_weak_subj=_has_keyword_word(subject_lower, _WEAK_OTP_KEYWORDS),
+        has_expiry_cue=_has_keyword(full_lower, _EXPIRY_CUES),
+        has_security_cue=_has_keyword(full_lower, _SECURITY_CUES),
+        has_promo_trap=bool(_TRAP_PROMO_RE.search(full_lower)),
+    )
     for code, start, end, kind, text in candidates:
         score, signals = _score_candidate(
             code,
@@ -700,8 +749,7 @@ def extract_otp(
             end,
             kind,
             text,
-            subject_lower=subject_lower,
-            full_lower=full_lower,
+            doc=doc,
             emphasized_set=emphasized_set,
             sender_has_otp_history=sender_has_otp_history,
         )

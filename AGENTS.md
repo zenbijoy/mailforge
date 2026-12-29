@@ -60,7 +60,7 @@ mailforge/
   mcp/                          # Phase 6 FastMCP server (3 safe read/temp-inbox tools)
   ops/                          # Caddyfile, backup.sh, restore.sh, logrotate.conf, Uptime Kuma monitors
   loadtest/locustfile.py        # Locust load test profile
-  docs/                         # LITE_HARDENING_SPEC, LITE_DEPLOY, DEPLOY, RUNBOOK, LEGAL_*, RETENTION_POLICY, PHASE9_ADDONS, PHASE10_PRO_MAILBOX
+  docs/                         # LITE_HARDENING_SPEC, LITE_DEPLOY, DEPLOY, RUNBOOK, LEGAL_*, RETENTION_POLICY, PHASE9_ADDONS, PHASE10_PRO_MAILBOX, SUPABASE_SETUP
 ```
 
 ## Working style

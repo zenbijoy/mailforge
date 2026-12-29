@@ -489,6 +489,22 @@
               "default": 50,
               "title": "Limit"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
           }
         ],
         "responses": {
@@ -2863,19 +2879,14 @@
               "type": "string"
             },
             "type": "array",
+            "maxItems": 16,
+            "minItems": 1,
             "title": "Scopes"
           },
           "expires_in_days": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 365.0,
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "integer",
+            "maximum": 365.0,
+            "minimum": 1.0,
             "title": "Expires In Days",
             "default": 90
           }
@@ -3020,6 +3031,7 @@
               "type": "string"
             },
             "type": "array",
+            "maxItems": 10,
             "title": "Events"
           },
           "include_otp": {
@@ -3414,7 +3426,8 @@
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": "array",
+                "maxItems": 10
               },
               {
                 "type": "null"

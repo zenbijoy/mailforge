@@ -6,6 +6,7 @@ import {
   createRandomAlias,
   createTempInbox24h,
   extractSafeHostname,
+  originPatternForBaseUrl,
   parseProblemError,
   validateApiKey,
   validateBaseUrl,
@@ -107,4 +108,39 @@ test('parseProblemError handles problem+json and plain HTTP fallback', () => {
     'Address already exists',
   )
   assert.equal(parseProblemError(502, 'Bad Gateway', 'text/plain', 'oops'), 'HTTP 502: Bad Gateway')
+})
+
+test('validateBaseUrl strips a pasted /api/v1 suffix and origin pattern is exact-origin', () => {
+  assert.equal(validateBaseUrl('https://api.example.com/api/v1/'), 'https://api.example.com')
+  assert.equal(validateBaseUrl('https://api.example.com/mailforge/api/v1'), 'https://api.example.com/mailforge')
+  assert.equal(originPatternForBaseUrl('https://api.example.com:8443/api/v1'), 'https://api.example.com:8443/*')
+  assert.equal(originPatternForBaseUrl('http://localhost:8000'), 'http://localhost:8000/*')
+  assert.throws(() => validateApiKey('mf_live_has spaces in it ok'), /mf_live_/i)
+})
+
+test('parseProblemError handles array detail and postJson rejects bad shapes/timeouts', async () => {
+  assert.equal(
+    parseProblemError(422, 'Unprocessable', 'application/problem+json',
+      JSON.stringify({ detail: [{ msg: 'ttl too large' }] })),
+    'ttl too large',
+  )
+  const config = { baseUrl: 'https://api.example.com', apiKey: 'mf_live_1234567890abcdef' }
+  await assert.rejects(
+    () => createRandomAlias({ config, fetchImpl: async () => new Response('<html>nope</html>', { status: 200 }) }),
+    /non-JSON/i,
+  )
+  await assert.rejects(
+    () => createRandomAlias({ config, fetchImpl: async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }) }),
+    /did not include an alias/i,
+  )
+  const timeoutFetch = async () => { const e = new Error('timed out'); e.name = 'TimeoutError'; throw e }
+  await assert.rejects(
+    () => createRandomAlias({ config, fetchImpl: timeoutFetch }),
+    /timed out after 15s/i,
+  )
+  const downFetch = async () => { throw new TypeError('Failed to fetch') }
+  await assert.rejects(
+    () => createRandomAlias({ config, fetchImpl: downFetch }),
+    /Could not reach/i,
+  )
 })

@@ -154,20 +154,27 @@ async def send_web_push(
         req_headers.update(headers)
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
+    ip_host = f"[{target.pinned_ip}]" if ":" in target.pinned_ip else target.pinned_ip
+    pinned_url = f"https://{ip_host}:443{target.path_and_query}"
+    pinned_headers = {**req_headers, "Host": target.hostname}
+
     async def _do_post(http: httpx.AsyncClient) -> httpx.Response:
         return await http.post(
-            target.original_url,
+            pinned_url,
             content=body,
-            headers=req_headers,
+            headers=pinned_headers,
             follow_redirects=False,
             timeout=timeout,
+            extensions={"sni_hostname": target.hostname},
         )
 
     try:
         if client is not None:
             resp = await _do_post(client)
         else:
-            async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as http:
+            async with httpx.AsyncClient(
+                follow_redirects=False, timeout=timeout, trust_env=False
+            ) as http:
                 resp = await _do_post(http)
     except httpx.TimeoutException:
         return PushDeliveryResult(ok=False, status_code=None, error_code="TIMEOUT")

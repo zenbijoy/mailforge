@@ -109,9 +109,14 @@ async def phase6_env():
         database_url="sqlite+aiosqlite:///:memory:",
         managed_domains=["mailforge.test", "temp.mailforge.test"],
         ingest_hmac_secret=HMAC_SECRET,
+        trusted_authserv_id="mx.mailforge.test",
         cookie_secure=True,
     )
     app = create_app(settings)
+    # Deterministic public-IP resolver: tests must not depend on live DNS
+    # (sandbox DNS may return benchmark-range addresses the SSRF guard blocks).
+    app.state.webhook_resolver = lambda host, port: ["93.184.216.34"]
+    app.state.push_resolver = lambda host, port: ["93.184.216.34"]
     async with app.state.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
@@ -184,10 +189,8 @@ async def test_e2e_ingest_bangla_otp_dedupe_attachment_leak_and_rules(phase6_env
     assert detail["leak_flagged"] is False
     att_id = detail["attachments"][0]["id"]
     r_att = await client.get(f"/api/v1/messages/{msg_id}/attachments/{att_id}")
-    assert r_att.status_code == 200
-    assert r_att.headers["content-type"] == "application/octet-stream"
-    assert "attachment" in r_att.headers["content-disposition"]
-    assert r_att.headers["x-content-type-options"] == "nosniff"
+    # Attachment bodies are not persisted; a fake empty 200 download is a bug.
+    assert r_att.status_code == 501
 
     # Leak detector flags second sender domain on same alias.
     raw2, hdrs2 = _build_signed_eml(
@@ -440,7 +443,9 @@ async def test_openapi_generated_cross_tenant_isolation_sweep(phase6_env):
                 headers={"Authorization": f"Bearer {b_key}"},
                 **body_kw,
             )
-            assert r_key.status_code == 404, (
+            # Session-only endpoints (api-keys, push) reject API keys with
+            # 403 before any resource lookup; that reveals no tenant data.
+            assert r_key.status_code in (403, 404), (
                 f"API-key isolation failure {method.upper()} {path} -> {r_key.status_code}: {r_key.text}"
             )
             checked += 1

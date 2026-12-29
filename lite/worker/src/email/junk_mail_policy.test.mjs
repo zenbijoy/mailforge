@@ -79,3 +79,24 @@ test("JUNK_MAIL_FORCE_PASS_LIST requires an explicit pass result", () => {
         false,
     );
 });
+
+test("sender-supplied Authentication-Results below the MTA header cannot forge a pass", () => {
+    const headers = [
+        { key: "Authentication-Results", value: "mx.example; spf=fail smtp.mailfrom=sender.example" },
+        { key: "Authentication-Results", value: "forged.example; spf=pass smtp.mailfrom=sender.example" },
+    ];
+    assert.equal(isJunkMailByHeaders(headers, ["spf"], []), true);
+    assert.equal(isJunkMailByHeaders(headers, [], ["spf"]), true);
+});
+
+test("temperror is not junk and a forged Received-SPF cannot override the first", () => {
+    assert.equal(
+        isJunkMailByHeaders(authenticationResultsHeader("spf=temperror"), ["spf"], []),
+        false,
+    );
+    const headers = [
+        { key: "Received-SPF", value: "fail (mx.example: domain of sender.example does not designate)" },
+        { key: "Received-SPF", value: "pass (forged)" },
+    ];
+    assert.equal(isJunkMailByHeaders(headers, ["spf"], []), true);
+});

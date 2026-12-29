@@ -17,6 +17,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mailforge.audit import record_audit_log
@@ -69,10 +70,13 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-def _client_ip(request: Request) -> str | None:
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip:
-        return cf_ip.strip()[:64]
+def _client_ip(request: Request, settings: Settings | None = None) -> str | None:
+    # CF-Connecting-IP is only trustworthy behind Cloudflare; otherwise any
+    # client can spoof audit/session IPs by sending the header directly.
+    if settings is not None and settings.trust_proxy_headers:
+        cf_ip = request.headers.get("cf-connecting-ip")
+        if cf_ip:
+            return cf_ip.strip()[:64]
     return request.client.host[:64] if request.client else None
 
 
@@ -148,7 +152,7 @@ async def issue_rotated_session(
         csrf_token=csrf_token,
         expires_at=now + timedelta(seconds=settings.session_ttl_seconds),
         is_admin_verified=is_admin_verified,
-        ip_address=_client_ip(request),
+        ip_address=_client_ip(request, settings),
         user_agent=(request.headers.get("user-agent") or "")[:512] or None,
     )
     db.add(new_session)
@@ -171,6 +175,14 @@ async def register(
     settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> GenericMessageResponse:
+    switches = getattr(request.app.state, "kill_switches", None) or {}
+    if switches.get("signups_paused"):
+        raise ProblemError(
+            status=503,
+            title="Signups Paused",
+            detail="New account registration is currently paused.",
+            error_type="https://mailforge.dev/problems/signups-paused",
+        )
     try:
         email = validate_external_recovery_email(payload.email, settings.managed_domains)
     except ValueError as exc:
@@ -185,7 +197,9 @@ async def register(
         await db.execute(select(User.id).where(User.email_normalized == email))
     ).scalar_one_or_none()
     if existing is not None:
-        # Uniform response to avoid revealing whether an account already exists.
+        # Uniform response + Argon2 work to avoid revealing (by body or
+        # timing) whether an account already exists.
+        hash_password(payload.password)
         return GenericMessageResponse(
             message="If this email is eligible, a verification link has been sent."
         )
@@ -202,7 +216,14 @@ async def register(
         verification_expires_at=datetime.now(UTC) + timedelta(hours=24),
     )
     db.add(user)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError:
+        # Concurrent registration of the same email: uniform response.
+        await db.rollback()
+        return GenericMessageResponse(
+            message="If this email is eligible, a verification link has been sent."
+        )
 
     profile_dek = generate_dek()
     profile_ct, profile_nonce = wrap_dek(
@@ -249,7 +270,7 @@ async def register(
         action="auth.register",
         target_type="user",
         target_id=str(user.id),
-        ip_address=_client_ip(request),
+        ip_address=_client_ip(request, settings),
         user_agent=request.headers.get("user-agent"),
     )
     await db.commit()
@@ -262,6 +283,7 @@ async def register(
 async def verify_email(
     payload: VerifyEmailRequest,
     request: Request,
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> GenericMessageResponse:
     token_hash = sha256_hex(payload.token)
@@ -287,7 +309,7 @@ async def verify_email(
         action="auth.verify_email",
         target_type="user",
         target_id=str(user.id),
-        ip_address=_client_ip(request),
+        ip_address=_client_ip(request, settings),
     )
     await db.commit()
     return GenericMessageResponse(message="Email verified.")
@@ -334,6 +356,14 @@ async def login(
             error_type="https://mailforge.dev/problems/invalid-credentials",
         )
 
+    if not user.is_verified:
+        raise ProblemError(
+            status=403,
+            title="Email Not Verified",
+            detail="Verify your email address before signing in.",
+            error_type="https://mailforge.dev/problems/email-not-verified",
+        )
+
     if needs_password_rehash(user.password_hash):
         user.password_hash = hash_password(payload.password)
 
@@ -355,7 +385,7 @@ async def login(
         action="auth.login",
         target_type="user",
         target_id=str(user.id),
-        ip_address=_client_ip(request),
+        ip_address=_client_ip(request, settings),
         user_agent=request.headers.get("user-agent"),
     )
     await db.commit()
@@ -387,7 +417,7 @@ async def logout(
         action="auth.logout",
         target_type="session",
         target_id=str(auth.session.id),
-        ip_address=_client_ip(request),
+        ip_address=_client_ip(request, settings),
     )
     await db.commit()
     _clear_session_cookies(response, settings=settings)
@@ -467,6 +497,7 @@ async def revoke_session(
     session_id: str,
     request: Request,
     auth: AuthenticatedSession = Depends(get_current_session),
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
     cache: SessionCache = Depends(get_session_cache),
 ) -> dict[str, bool]:
@@ -494,7 +525,7 @@ async def revoke_session(
         action="auth.session_revoke",
         target_type="session",
         target_id=str(target.id),
-        ip_address=_client_ip(request),
+        ip_address=_client_ip(request, settings),
     )
     await db.commit()
     return {"revoked": True}
@@ -504,6 +535,7 @@ async def revoke_session(
 async def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> GenericMessageResponse:
     try:
@@ -524,7 +556,7 @@ async def forgot_password(
             action="auth.password_forgot",
             target_type="user",
             target_id=str(user.id),
-            ip_address=_client_ip(request),
+            ip_address=_client_ip(request, settings),
         )
         await db.commit()
     return GenericMessageResponse(message=_UNIFORM_FORGOT_MESSAGE)
@@ -580,7 +612,7 @@ async def reset_password(
         action="auth.password_reset",
         target_type="user",
         target_id=str(user.id),
-        ip_address=_client_ip(request),
+        ip_address=_client_ip(request, settings),
     )
     await db.commit()
     _clear_session_cookies(response, settings=settings)

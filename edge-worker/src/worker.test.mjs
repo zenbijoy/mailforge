@@ -45,7 +45,7 @@ function createFakeD1() {
                     if (sql.includes("FROM pending_inbound")) {
                         const [nowSec, limit] = params;
                         const results = rows
-                            .filter((r) => (r.status === "pending" || r.status === "retrying") && r.next_retry_at <= nowSec)
+                            .filter((r) => ["pending", "retrying", "auth_error"].includes(r.status) && r.next_retry_at <= nowSec)
                             .sort((a, b) => a.next_retry_at - b.next_retry_at || a.id - b.id)
                             .slice(0, limit);
                         return { results };
@@ -53,12 +53,21 @@ function createFakeD1() {
                     return { results: [] };
                 },
                 async run() {
-                    if (sql.includes("INSERT OR IGNORE INTO pending_inbound")) {
+                    if (sql.includes("INSERT INTO pending_inbound")) {
                         const [
                             idempotency_key, recipient, sender, body_sha256, size_bytes, raw_eml,
                             attempts, next_retry_at, status, error_code, created_at, updated_at,
                         ] = params;
-                        if (rows.some((r) => r.idempotency_key === idempotency_key)) {
+                        const existing = rows.find((r) => r.idempotency_key === idempotency_key);
+                        if (existing) {
+                            // ON CONFLICT ... WHERE status IN (dead_letter, auth_error)
+                            if (existing.status === "dead_letter" || existing.status === "auth_error") {
+                                Object.assign(existing, {
+                                    sender, size_bytes, raw_eml, attempts: 0,
+                                    next_retry_at, status, error_code, updated_at,
+                                });
+                                return { success: true, meta: { changes: 1 } };
+                            }
                             return { success: true, meta: { changes: 0 } };
                         }
                         rows.push({
@@ -79,10 +88,18 @@ function createFakeD1() {
                         if (row) Object.assign(row, { attempts, status: "dead_letter", error_code, updated_at });
                         return { success: true, meta: { changes: row ? 1 : 0 } };
                     }
+                    if (sql.includes("UPDATE pending_inbound SET next_retry_at = ?")) {
+                        const [next_retry_at, updated_at, id, nowSec] = params;
+                        const row = rows.find((r) => r.id === id
+                            && ["pending", "retrying", "auth_error"].includes(r.status)
+                            && r.next_retry_at <= nowSec);
+                        if (row) Object.assign(row, { next_retry_at, updated_at });
+                        return { success: true, meta: { changes: row ? 1 : 0 } };
+                    }
                     if (sql.includes("UPDATE pending_inbound SET attempts = ?, status = 'auth_error'")) {
-                        const [attempts, next_retry_at, updated_at, id] = params;
+                        const [attempts, error_code, next_retry_at, updated_at, id] = params;
                         const row = rows.find((r) => r.id === id);
-                        if (row) Object.assign(row, { attempts, status: "auth_error", error_code: "HTTP_401", next_retry_at, updated_at });
+                        if (row) Object.assign(row, { attempts, status: "auth_error", error_code, next_retry_at, updated_at });
                         return { success: true, meta: { changes: row ? 1 : 0 } };
                     }
                     if (sql.includes("UPDATE pending_inbound SET attempts = ?, status = 'retrying'")) {
@@ -316,4 +333,119 @@ test("handleScheduled retries pending rows, dead-letters after max attempts, and
     assert.ok(!jsonText.includes(VECTOR.secret));
     assert.ok(!jsonText.includes("482910"));
     assert.ok(!jsonText.includes("Retry me"));
+});
+
+test("auth_error rows are retried by the sweeper and dead-letter at max attempts", async () => {
+    const body = new TextEncoder().encode(VECTOR.bodyText);
+    const db = createFakeD1();
+    const env = makeEnv(db, { INGEST_MAX_ATTEMPTS: "2" });
+    await handleEmail(makeMessage(body), env, {
+        nowSeconds: () => 1000,
+        fetchImpl: async () => new Response("", { status: 401 }),
+    });
+    assert.equal(db.rows[0].status, "auth_error");
+    // Secret fixed: sweeper must pick the auth_error row up and deliver it.
+    const sweep = await handleScheduled(env, {
+        nowSeconds: () => 2000,
+        fetchImpl: async () => new Response("", { status: 202 }),
+    });
+    assert.deepEqual(sweep, { processed: 1, delivered: 1, retried: 0, deadLettered: 0, authErrors: 0 });
+    assert.equal(db.rows.length, 0);
+    assert.equal(db.alerts.has(HMAC_ALERT_KEY), false);
+
+    // Persistent 401 dead-letters instead of retrying forever.
+    await handleEmail(makeMessage(body), env, {
+        nowSeconds: () => 3000,
+        fetchImpl: async () => new Response("", { status: 401 }),
+    });
+    await handleScheduled(env, {
+        nowSeconds: () => 4000,
+        fetchImpl: async () => new Response("", { status: 401 }),
+    });
+    assert.equal(db.rows[0].status, "auth_error");
+    const sweep2 = await handleScheduled(env, {
+        nowSeconds: () => 5000,
+        fetchImpl: async () => new Response("", { status: 401 }),
+    });
+    assert.equal(sweep2.deadLettered, 1);
+    assert.equal(db.rows[0].status, "dead_letter");
+});
+
+test("redirects are not followed and missing secret buffers instead of throwing", async () => {
+    const body = new TextEncoder().encode(VECTOR.bodyText);
+    const db = createFakeD1();
+    let seenRedirect = null;
+    const res = await handleEmail(makeMessage(body), makeEnv(db), {
+        nowSeconds: () => 1000,
+        fetchImpl: async (url, init) => {
+            seenRedirect = init.redirect;
+            return new Response("", { status: 302, headers: { Location: "https://elsewhere.example/" } });
+        },
+    });
+    assert.equal(seenRedirect, "manual");
+    assert.equal(res.action, "buffered");
+    assert.equal(db.rows.length, 1);
+    assert.equal(db.rows[0].status, "pending");
+
+    const db2 = createFakeD1();
+    const res2 = await handleEmail(makeMessage(body), makeEnv(db2, { INGEST_HMAC_SECRET: "" }), {
+        nowSeconds: () => 1000,
+        fetchImpl: async () => { throw new Error("should not fetch without secret"); },
+    });
+    assert.equal(res2.action, "buffered");
+    assert.equal(res2.errorCode, "CONFIG_MISSING_SECRET");
+    assert.equal(db2.rows[0].status, "auth_error");
+    assert.equal(db2.alerts.has(HMAC_ALERT_KEY), true);
+});
+
+test("invalid envelope addresses are rejected, empty sender is allowed", async () => {
+    const body = new TextEncoder().encode(VECTOR.bodyText);
+    const db = createFakeD1();
+    const bad = makeMessage(body, { to: "alice@example.com\r\nX-Injected: 1" });
+    const res = await handleEmail(bad, makeEnv(db), {
+        fetchImpl: async () => { throw new Error("should not fetch"); },
+    });
+    assert.equal(res.action, "rejected");
+    assert.equal(res.errorCode, "INVALID_RECIPIENT");
+
+    const bounce = makeMessage(body, { from: "" });
+    const res2 = await handleEmail(bounce, makeEnv(db), {
+        nowSeconds: () => 1000,
+        fetchImpl: async () => new Response("", { status: 202 }),
+    });
+    assert.equal(res2.action, "accepted");
+});
+
+test("redelivery revives a dead-lettered buffer row", async () => {
+    const body = new TextEncoder().encode(VECTOR.bodyText);
+    const db = createFakeD1();
+    const env = makeEnv(db, { INGEST_MAX_ATTEMPTS: "1" });
+    await handleEmail(makeMessage(body), env, {
+        nowSeconds: () => 1000,
+        fetchImpl: async () => new Response("", { status: 503 }),
+    });
+    await handleScheduled(env, {
+        nowSeconds: () => 2000,
+        fetchImpl: async () => new Response("", { status: 503 }),
+    });
+    assert.equal(db.rows[0].status, "dead_letter");
+    const res = await handleEmail(makeMessage(body), env, {
+        nowSeconds: () => 3000,
+        fetchImpl: async () => new Response("", { status: 503 }),
+    });
+    assert.equal(res.action, "buffered");
+    assert.equal(db.rows.length, 1);
+    assert.equal(db.rows[0].status, "pending");
+    assert.equal(db.rows[0].attempts, 0);
+});
+
+test("oversized MAX_MESSAGE_BYTES config is clamped to the D1-safe ceiling", async () => {
+    const db = createFakeD1();
+    const env = makeEnv(db, { MAX_MESSAGE_BYTES: "10485760" });
+    const msg = makeMessage(new Uint8Array(10), { rawSize: 1_900_001 });
+    const res = await handleEmail(msg, env, {
+        fetchImpl: async () => { throw new Error("should not fetch"); },
+    });
+    assert.equal(res.action, "rejected");
+    assert.equal(res.errorCode, "SIZE_CAP");
 });

@@ -1,10 +1,11 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Check, Copy, KeyRound, Plus, Trash2 } from 'lucide-react'
 import { mailforgeApi } from '../lib/api'
 import { formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import type { ApiKeyItem, CreatedApiKeyResponse } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface ApiKeysPageProps {
   t: (key: I18nKey) => string
@@ -29,13 +30,16 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
   const [loading, setLoading] = useState(true)
   const [createdKey, setCreatedKey] = useState<CreatedApiKeyResponse | null>(null)
   const [copied, setCopied] = useState(false)
+  const [loadError, setLoadError] = useState(false)
+  const closeCreatedRef = useRef<HTMLButtonElement>(null)
 
   const load = async () => {
     setLoading(true)
+    setLoadError(false)
     try {
       setKeys(await mailforgeApi.listApiKeys())
     } catch {
-      // Offline banner shows connectivity
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
@@ -44,6 +48,16 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
   useEffect(() => {
     void load()
   }, [])
+
+  useEffect(() => {
+    if (!createdKey) return
+    closeCreatedRef.current?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCreatedKey(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [createdKey])
 
   const toggleScope = (scope: string) => {
     setScopes((prev) => (prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]))
@@ -56,7 +70,7 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
       const created = await mailforgeApi.createApiKey({
         name: name.trim(),
         scopes,
-        expires_in_days: expiresDays,
+        expires_in_days: Number.isFinite(expiresDays) ? Math.min(365, Math.max(1, Math.round(expiresDays))) : 90,
       })
       setCreatedKey(created)
       setCopied(false)
@@ -146,6 +160,9 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
         </button>
       </form>
 
+      {loadError && !loading ? (
+        <LoadError message={t('loadFailed')} retryLabel={t('retry')} onRetry={() => void load()} />
+      ) : (
       <div className="mf-card overflow-hidden">
         {loading ? (
           <div className="p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
@@ -179,12 +196,13 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
           </ul>
         )}
       </div>
+      )}
 
       {/* Show-once modal */}
       {createdKey && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60" role="dialog" aria-modal="true">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60" role="dialog" aria-modal="true" aria-labelledby="created-key-title">
           <div className="mf-card w-full max-w-lg p-6 space-y-4">
-            <h2 className="text-lg font-semibold">{t('apiKeyShowOnceTitle')}</h2>
+            <h2 id="created-key-title" className="text-lg font-semibold">{t('apiKeyShowOnceTitle')}</h2>
             <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 p-3 rounded-lg">
               {t('apiKeyShowOnceWarn')}
             </p>
@@ -198,7 +216,7 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
               </button>
             </div>
             <div className="flex justify-end">
-              <button type="button" onClick={() => setCreatedKey(null)} className="mf-btn-secondary px-4 py-2 rounded-lg text-sm">
+              <button ref={closeCreatedRef} type="button" onClick={() => setCreatedKey(null)} className="mf-btn-secondary px-4 py-2 rounded-lg text-sm">
                 {t('close')}
               </button>
             </div>

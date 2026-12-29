@@ -28,9 +28,13 @@ const timingSafeEqualStrings = (a: string, b: string): boolean => {
     return diff === 0;
 };
 
-const decodeSecret = (secret: string): Uint8Array => {
+const decodeSecret = (secret: string): Uint8Array | null => {
     if (secret.startsWith("whsec_")) {
-        return decodeBase64(secret.slice("whsec_".length));
+        try {
+            return decodeBase64(secret.slice("whsec_".length));
+        } catch {
+            return null; // malformed whsec_ secret: fail closed, never throw
+        }
     }
     return encoder.encode(secret);
 };
@@ -61,11 +65,14 @@ export const verifyWebhookSignature = async ({
     if (!/^\d+$/.test(tsStr)) {
         return false;
     }
-    if (Math.abs(nowSeconds - Number.parseInt(tsStr, 10)) > maxSkewSeconds) {
+    if (maxSkewSeconds < 0 || Math.abs(nowSeconds - Number.parseInt(tsStr, 10)) > maxSkewSeconds) {
         return false;
     }
 
     const keyBytes = decodeSecret(secret);
+    if (!keyBytes || keyBytes.length === 0) {
+        return false;
+    }
     const key = await crypto.subtle.importKey(
         "raw",
         keyBytes as unknown as BufferSource,

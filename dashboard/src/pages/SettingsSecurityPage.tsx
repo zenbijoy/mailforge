@@ -3,7 +3,7 @@ import { Bell, Download, Fingerprint, Settings, ShieldCheck, Trash2 } from 'luci
 import { mailforgeApi } from '../lib/api'
 import { formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
-import { isPushSupported, unsubscribeFromWebPush } from '../lib/push'
+import { isPushSupported, subscribeToWebPush, unsubscribeFromWebPush } from '../lib/push'
 import type { ActiveSessionItem, Locale, Theme, UserSessionInfo } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
 
@@ -37,7 +37,7 @@ export function SettingsSecurityPage({
     return saved !== null ? saved === 'true' : (user.ai_fallback_enabled ?? false)
   })
   const [sessions, setSessions] = useState<ActiveSessionItem[]>([])
-  const [deletePassword, setDeletePassword] = useState('')
+  const [deleteConfirm, setDeleteConfirm] = useState('')
 
   // Live MFA state
   const [totpEnabled, setTotpEnabled] = useState(Boolean(user.totp_enabled))
@@ -97,8 +97,8 @@ export function SettingsSecurityPage({
       setTotpEnabled(true)
       setSetupData(null)
       setTotpCode('')
-      setRecoveryCodes(res.recovery_codes)
-      setRecoveryRemaining(res.recovery_codes.length)
+      setRecoveryCodes(res.recovery_codes.length > 0 ? res.recovery_codes : null)
+      if (res.recovery_codes.length > 0) setRecoveryRemaining(res.recovery_codes.length)
       onToast('success', 'TOTP 2FA enabled — save your recovery codes offline.')
     } catch (err) {
       onToast('error', 'Verification failed', err instanceof Error ? err.message : undefined)
@@ -175,14 +175,36 @@ export function SettingsSecurityPage({
     }
   }
 
+  const handleEnablePush = async () => {
+    const vapidKey = (import.meta.env.VITE_VAPID_PUBLIC_KEY as string | undefined)?.trim()
+    if (!vapidKey) {
+      onToast('error', 'Web Push is not configured on this deployment (no VAPID key).')
+      return
+    }
+    try {
+      const sub = await subscribeToWebPush(vapidKey)
+      await mailforgeApi.createPushSubscription({
+        endpoint: sub.endpoint,
+        p256dh: sub.keys.p256dh,
+        auth_secret: sub.keys.auth,
+        include_otp: false,
+      })
+      const refreshed = await mailforgeApi.listPushSubscriptions()
+      setPushSubs(refreshed.items)
+      onToast('success', 'Push alerts enabled for this browser')
+    } catch (err) {
+      onToast('error', 'Push setup failed', err instanceof Error ? err.message : undefined)
+    }
+  }
+
   const handleDeleteAccount = async () => {
-    if (!deletePassword) {
-      onToast('error', 'Enter your password to confirm account deletion')
+    if (deleteConfirm.trim() !== 'DELETE') {
+      onToast('error', t('deleteConfirmLabel'))
       return
     }
     if (!window.confirm(t('settingsDeleteWarn'))) return
     try {
-      await mailforgeApi.deleteAccount(deletePassword)
+      await mailforgeApi.deleteAccount()
       onToast('info', 'Account deleted')
       onDeleted()
     } catch (err) {
@@ -277,6 +299,8 @@ export function SettingsSecurityPage({
               <input
                 type="text"
                 inputMode="numeric"
+                autoComplete="one-time-code"
+                aria-label="6-digit TOTP code"
                 placeholder="6-digit code"
                 value={totpCode}
                 onChange={(e) => setTotpCode(e.target.value)}
@@ -297,6 +321,8 @@ export function SettingsSecurityPage({
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <input
               type="text"
+              autoComplete="one-time-code"
+              aria-label="TOTP or recovery code"
               placeholder="TOTP or recovery code"
               value={totpCode}
               onChange={(e) => setTotpCode(e.target.value)}
@@ -340,6 +366,15 @@ export function SettingsSecurityPage({
         <p className="text-xs text-[var(--mf-text-muted)]">
           Browser support: {pushSupported ? 'Available' : 'Not supported in this browser'}. Push alerts never include email bodies or OTP codes unless explicitly opted in.
         </p>
+        {pushSupported && (
+          <button
+            type="button"
+            onClick={() => void handleEnablePush()}
+            className="mf-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium"
+          >
+            <Bell className="h-3.5 w-3.5" /> Enable push alerts on this browser
+          </button>
+        )}
         {pushSubs.length === 0 ? (
           <p className="text-xs text-[var(--mf-text-muted)]">No active push subscriptions registered.</p>
         ) : (
@@ -413,12 +448,15 @@ export function SettingsSecurityPage({
           </h2>
           <p className="text-xs text-[var(--mf-text-muted)]">{t('settingsDeleteWarn')}</p>
           <div className="flex flex-wrap gap-2">
+            <label className="sr-only" htmlFor="delete-confirm">{t('deleteConfirmLabel')}</label>
             <input
-              type="password"
-              placeholder="Confirm password"
-              value={deletePassword}
-              onChange={(e) => setDeletePassword(e.target.value)}
-              className="mf-input px-3 py-1.5 text-sm"
+              id="delete-confirm"
+              type="text"
+              autoComplete="off"
+              placeholder={t('deleteConfirmLabel')}
+              value={deleteConfirm}
+              onChange={(e) => setDeleteConfirm(e.target.value)}
+              className="mf-input mf-mono px-3 py-1.5 text-sm"
             />
             <button
               type="button"

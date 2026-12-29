@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -121,6 +122,10 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def _handle_unexpected(request: Request, _exc: Exception) -> JSONResponse:
+        # Type only: exception messages may contain secrets/message bodies.
+        logging.getLogger("mailforge").error(
+            "unhandled_exception type=%s path=%s", type(_exc).__name__, request.url.path
+        )
         return problem_response(
             status=500,
             title="Internal Server Error",

@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   ActiveSessionItem,
   AdminOverview,
   ApiKeyItem,
+  AuthVerdict,
   CreatedApiKeyResponse,
   CursorPage,
   EmailAlias,
@@ -14,10 +15,14 @@ import type {
   SenderRule,
   UsageSummary,
   UserSessionInfo,
+  WebhookDeliveryItem,
   WebhookItem,
 } from '../types'
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/** Name of the double-submit CSRF cookie set by Core (httponly=False by design). */
+export const CSRF_COOKIE_NAME = 'mf_csrf'
 
 export class ApiError extends Error {
   status: number
@@ -32,6 +37,7 @@ export class ApiError extends Error {
 }
 
 let csrfToken: string | null = null
+let unauthorizedHandler: (() => void) | null = null
 
 export function setCsrfToken(token: string | null): void {
   csrfToken = token
@@ -41,24 +47,80 @@ export function getCsrfToken(): string | null {
   return csrfToken
 }
 
+/** Register a callback invoked when any request returns 401 (session expired). */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
+/**
+ * Core never returns the CSRF token in JSON (UserMeResponse has no such
+ * field); it is delivered as the non-HttpOnly `mf_csrf` cookie for
+ * double-submit verification. Read it fresh on every mutating request so
+ * login/logout/rotation are picked up without extra plumbing.
+ */
+export function readCsrfCookie(cookieString?: string): string | null {
+  const raw = cookieString ?? (typeof document !== 'undefined' ? document.cookie : '')
+  if (!raw) return null
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    if (part.slice(0, eq).trim() === CSRF_COOKIE_NAME) {
+      const value = part.slice(eq + 1).trim()
+      try {
+        return decodeURIComponent(value) || null
+      } catch {
+        return value || null
+      }
+    }
+  }
+  return null
+}
+
 export function getApiBaseUrl(): string {
   const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
   return configured ? configured.replace(/\/+$/, '') : '/api/v1'
+}
+
+interface RawProblem {
+  type?: string
+  title?: string
+  status?: number
+  detail?: unknown
+  instance?: string
+  code?: string
+  errors?: unknown
 }
 
 export async function parseProblemResponse(response: Response): Promise<ProblemDetails> {
   const contentType = response.headers.get('content-type') || ''
   if (contentType.includes('application/problem+json') || contentType.includes('application/json')) {
     try {
-      const body = (await response.json()) as Partial<ProblemDetails>
+      const body = (await response.json()) as RawProblem
+      // Core validation errors: detail is a string and `errors` is an array
+      // of {loc, msg, type}. Surface the first field errors in the message.
+      let detail = typeof body.detail === 'string' ? body.detail : undefined
+      const fieldErrors: string[] = []
+      if (Array.isArray(body.errors)) {
+        for (const entry of body.errors as Array<{ loc?: unknown; msg?: unknown }>) {
+          if (entry && typeof entry.msg === 'string') {
+            const loc = Array.isArray(entry.loc)
+              ? entry.loc.filter((p) => p !== 'body').join('.')
+              : ''
+            fieldErrors.push(loc ? `${loc}: ${entry.msg}` : entry.msg)
+          }
+        }
+      }
+      if (fieldErrors.length > 0) {
+        detail = `${detail ?? 'Request validation failed.'} (${fieldErrors.slice(0, 3).join('; ')})`
+      }
       return {
         type: body.type,
         title: body.title || response.statusText || `HTTP ${response.status}`,
         status: body.status ?? response.status,
-        detail: body.detail,
+        detail,
         instance: body.instance,
         code: body.code,
-        errors: body.errors,
+        errors: fieldErrors.length > 0 ? fieldErrors : undefined,
       }
     } catch {
       // Fallback below
@@ -85,8 +147,9 @@ export async function apiFetch<T>(path: string, options: ApiRequestOptions = {})
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json'
   }
-  if (MUTATING_METHODS.has(method) && csrfToken) {
-    headers['X-CSRF-Token'] = csrfToken
+  if (MUTATING_METHODS.has(method)) {
+    const token = csrfToken ?? readCsrfCookie()
+    if (token) headers['X-CSRF-Token'] = token
   }
   if (options.idempotencyKey) {
     headers['Idempotency-Key'] = options.idempotencyKey
@@ -101,17 +164,251 @@ export async function apiFetch<T>(path: string, options: ApiRequestOptions = {})
   })
 
   if (!response.ok) {
-    throw new ApiError(await parseProblemResponse(response))
+    const problem = await parseProblemResponse(response)
+    if (response.status === 401) unauthorizedHandler?.()
+    throw new ApiError(problem)
   }
 
   if (response.status === 204) {
     return undefined as T
   }
-  return (await response.json()) as T
+  const text = await response.text()
+  if (!text.trim()) return undefined as T
+  return JSON.parse(text) as T
+}
+
+// ---------------------------------------------------------------------------
+// Normalizers: Core serializers (core/openapi.json + api_v1.py) differ from
+// the dashboard's page-facing types. Map once here so pages never crash on
+// missing fields (sender_address vs sender, html_sanitized vs html_body,
+// {items: [...]} envelopes, key_prefix vs prefix, ...).
+// ---------------------------------------------------------------------------
+
+type Raw = Record<string, unknown>
+
+function asRecord(value: unknown): Raw {
+  return value && typeof value === 'object' ? (value as Raw) : {}
+}
+
+function str(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+function num(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function itemsOf(value: unknown): Raw[] {
+  if (Array.isArray(value)) return value.map(asRecord)
+  const items = asRecord(value).items
+  return Array.isArray(items) ? items.map(asRecord) : []
+}
+
+export function normalizeAlias(raw: unknown): EmailAlias {
+  const r = asRecord(raw)
+  const kind = r.kind === 'temporary' ? 'temporary' : 'permanent'
+  const status = ['active', 'disabled', 'expired', 'burned', 'deleted'].includes(str(r.status))
+    ? (str(r.status) as EmailAlias['status'])
+    : 'active'
+  return {
+    id: str(r.id),
+    address: str(r.address),
+    local_part: str(r.local_part),
+    domain: str(r.domain),
+    kind,
+    status,
+    notes: typeof r.notes === 'string' ? r.notes : null,
+    first_sender_domain: typeof r.first_sender_domain === 'string' ? r.first_sender_domain : null,
+    leak_flagged: r.leak_flagged === true,
+    expires_at: typeof r.expires_at === 'string' ? r.expires_at : null,
+    message_count: typeof r.message_count === 'number' ? r.message_count : null,
+    created_at: str(r.created_at),
+    rules: Array.isArray(r.rules) ? r.rules.map((rule) => normalizeSenderRule(rule)) : undefined,
+  }
+}
+
+export function normalizeSenderRule(raw: unknown): SenderRule {
+  const r = asRecord(raw)
+  return {
+    id: str(r.id),
+    alias_id: typeof r.alias_id === 'string' ? r.alias_id : undefined,
+    match_field: (['sender_domain', 'sender_email', 'subject'].includes(str(r.match_field))
+      ? str(r.match_field)
+      : 'sender_domain') as SenderRule['match_field'],
+    match_pattern: str(r.match_pattern),
+    action: (['archive', 'spam', 'notify', 'webhook', 'allow', 'block'].includes(str(r.action))
+      ? str(r.action)
+      : 'spam') as SenderRule['action'],
+    priority: num(r.priority, 100),
+  }
+}
+
+function verdict(value: unknown): AuthVerdict {
+  const v = str(value).toLowerCase()
+  return v === 'pass' || v === 'fail' || v === 'softfail' || v === 'none'
+    ? (v as AuthVerdict)
+    : 'unknown'
+}
+
+function trustStatus(r: Raw): EmailMessageSummary['trust_status'] {
+  const verdicts = [verdict(r.spf_result), verdict(r.dkim_result), verdict(r.dmarc_result)]
+  if (verdicts.includes('fail')) return 'danger'
+  if (verdicts.includes('softfail')) return 'warning'
+  if (verdicts.every((v) => v === 'pass')) return 'verified'
+  return 'unknown'
+}
+
+export function normalizeMessageSummary(raw: unknown): EmailMessageSummary {
+  const r = asRecord(raw)
+  const folder = ['inbox', 'archived', 'spam', 'trash'].includes(str(r.folder))
+    ? (str(r.folder) as MessageFolder)
+    : 'inbox'
+  return {
+    id: str(r.id),
+    alias_id: str(r.alias_id),
+    alias_address: str(r.alias_address) || str(r.recipient),
+    sender: str(r.sender) || str(r.sender_address),
+    sender_domain: str(r.sender_domain),
+    subject: str(r.subject),
+    snippet: str(r.snippet),
+    folder,
+    is_read: r.is_read === true,
+    leak_flagged: r.leak_flagged === true,
+    trust_status: trustStatus(r),
+    has_attachments: r.has_attachments === true,
+    otp_status: 'none',
+    received_at: str(r.received_at),
+  }
+}
+
+export function normalizeOtp(raw: unknown): OtpInfo | null {
+  const r = asRecord(raw)
+  const code = typeof r.code === 'string' && r.code ? r.code : null
+  if (!code || r.detected === false || str(r.status) === 'none') return null
+  return {
+    id: str(r.id) || str(r.message_id),
+    message_id: str(r.message_id),
+    alias_address: str(r.alias_address),
+    code,
+    sender: str(r.sender),
+    subject: str(r.subject),
+    confidence: num(r.confidence),
+    status: str(r.status) === 'confirmed' ? 'confirmed' : 'possible',
+    signals: Array.isArray(r.signals) ? r.signals.map((s) => String(s)) : [],
+    received_at: str(r.received_at),
+  }
+}
+
+export function normalizeMessageDetail(raw: unknown, otpRaw?: unknown): EmailMessageDetail {
+  const r = asRecord(raw)
+  const summary = normalizeMessageSummary(r)
+  const linkMismatches = Array.isArray(r.link_mismatches) ? r.link_mismatches : []
+  const warnings = Array.isArray(r.trust_warnings) ? r.trust_warnings.map((w) => String(w)) : []
+  const attachments = (Array.isArray(r.attachments) ? r.attachments : []).map((entry) => {
+    const a = asRecord(entry)
+    const attId = str(a.id)
+    return {
+      id: attId,
+      filename: str(a.filename, 'attachment'),
+      content_type: str(a.content_type) || str(a.mime_type, 'application/octet-stream'),
+      size_bytes: num(a.size_bytes),
+      sha256: str(a.sha256) || str(a.sha256_hex),
+      download_url:
+        str(a.download_url) ||
+        `${getApiBaseUrl()}/messages/${encodeURIComponent(summary.id)}/attachments/${encodeURIComponent(attId)}`,
+    }
+  })
+  const otp = otpRaw !== undefined ? normalizeOtp(otpRaw) : null
+  return {
+    ...summary,
+    has_attachments: attachments.length > 0,
+    otp_status: otp ? otp.status : 'none',
+    text_plain: typeof r.text_plain === 'string' ? r.text_plain : null,
+    html_body:
+      (typeof r.html_body === 'string' && r.html_body) ||
+      (typeof r.html_sanitized === 'string' && r.html_sanitized) ||
+      null,
+    reply_to: typeof r.reply_to === 'string' ? r.reply_to : null,
+    attachments,
+    otp,
+    trust: {
+      spf: verdict(r.spf_result),
+      dkim: verdict(r.dkim_result),
+      dmarc: verdict(r.dmarc_result),
+      punycode_flagged: warnings.some((w) => /punycode|homograph|lookalike/i.test(w)),
+      homograph_flagged: warnings.some((w) => /homograph/i.test(w)),
+      reply_to_mismatch: warnings.some((w) => /reply-?to/i.test(w)),
+      link_mismatch_count: linkMismatches.length,
+      warnings,
+    },
+    blocked_remote_images_count:
+      typeof r.remote_images_blocked === 'number' ? r.remote_images_blocked : undefined,
+    stripped_tracking_params_count:
+      typeof r.tracking_params_stripped === 'number' ? r.tracking_params_stripped : undefined,
+  }
+}
+
+export function normalizeApiKey(raw: unknown): ApiKeyItem {
+  const r = asRecord(raw)
+  return {
+    id: str(r.id),
+    name: str(r.name),
+    prefix: str(r.prefix) || str(r.key_prefix),
+    scopes: Array.isArray(r.scopes) ? r.scopes.map((s) => String(s)) : [],
+    expires_at: typeof r.expires_at === 'string' ? r.expires_at : null,
+    last_used_at: typeof r.last_used_at === 'string' ? r.last_used_at : null,
+    revoked_at: typeof r.revoked_at === 'string' ? r.revoked_at : null,
+    created_at: str(r.created_at),
+  }
+}
+
+export function normalizeWebhookDelivery(raw: unknown): WebhookDeliveryItem {
+  const r = asRecord(raw)
+  const status = str(r.status).toLowerCase()
+  return {
+    id: str(r.id),
+    event_type: str(r.event_type),
+    status_code: typeof r.http_status === 'number' ? r.http_status : null,
+    attempt: num(r.attempts, num(r.attempt)),
+    delivered: ['delivered', 'succeeded', 'success'].includes(status),
+    status,
+    error: typeof r.last_error_code === 'string' ? r.last_error_code : null,
+    created_at: str(r.created_at),
+  }
+}
+
+export function normalizeWebhook(raw: unknown): WebhookItem {
+  const r = asRecord(raw)
+  return {
+    id: str(r.id),
+    url: str(r.url),
+    description: typeof r.description === 'string' ? r.description : null,
+    events: Array.isArray(r.events) ? r.events.map((e) => String(e)) : [],
+    include_otp: r.include_otp === true,
+    enabled: r.enabled !== false,
+    secret_prefix: str(r.secret_prefix),
+    last_delivery_at: typeof r.last_delivery_at === 'string' ? r.last_delivery_at : null,
+    created_at: str(r.created_at),
+    deliveries: Array.isArray(r.deliveries)
+      ? r.deliveries.map((d) => normalizeWebhookDelivery(d))
+      : undefined,
+  }
+}
+
+function pageOf<T>(raw: unknown, map: (item: Raw) => T): CursorPage<T> {
+  const r = asRecord(raw)
+  const nextCursor = typeof r.next_cursor === 'string' ? r.next_cursor : null
+  return { items: itemsOf(raw).map(map), next_cursor: nextCursor, has_more: nextCursor !== null }
+}
+
+export interface CreatedWebhook extends WebhookItem {
+  /** Shown exactly once at creation; Core never returns it again. */
+  signing_secret: string
 }
 
 export const mailforgeApi = {
-  // Auth
+  // Auth. Register returns only {message} (verification email); no session
+  // is issued until the address is verified and the user signs in.
   me: () => apiFetch<UserSessionInfo>('/auth/me'),
   login: (email: string, password: string) =>
     apiFetch<UserSessionInfo>('/auth/login', {
@@ -124,11 +421,16 @@ export const mailforgeApi = {
     display_name?: string | null
     invite_code?: string | null
   }) =>
-    apiFetch<UserSessionInfo>('/auth/register', {
+    apiFetch<{ message: string }>('/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  logout: () => apiFetch<void>('/auth/logout', { method: 'POST' }),
+  verifyEmail: (token: string) =>
+    apiFetch<{ message: string }>('/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+  logout: () => apiFetch<{ message: string }>('/auth/logout', { method: 'POST' }),
   forgotPassword: (email: string) =>
     apiFetch<{ message: string }>('/auth/password/forgot', {
       method: 'POST',
@@ -139,53 +441,114 @@ export const mailforgeApi = {
       method: 'POST',
       body: JSON.stringify({ token, new_password }),
     }),
-  listSessions: () => apiFetch<ActiveSessionItem[]>('/auth/sessions'),
+  listSessions: async (): Promise<ActiveSessionItem[]> => {
+    const raw = await apiFetch<unknown>('/auth/sessions')
+    return itemsOf(raw).map((r) => ({
+      id: str(r.id),
+      user_agent: typeof r.user_agent === 'string' ? r.user_agent : null,
+      ip_prefix: typeof r.ip_prefix === 'string' ? r.ip_prefix : null,
+      created_at: str(r.created_at),
+      expires_at: str(r.expires_at) || undefined,
+      is_current: r.is_current === true,
+    }))
+  },
   revokeSession: (sessionId: string) =>
     apiFetch<void>(`/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
 
   // Usage
-  getUsage: () => apiFetch<UsageSummary>('/usage'),
-
-  // Aliases
-  listAliases: (params?: { kind?: 'permanent' | 'temporary'; q?: string }) => {
-    const qs = new URLSearchParams()
-    if (params?.kind) qs.set('kind', params.kind)
-    if (params?.q) qs.set('q', params.q)
-    const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return apiFetch<CursorPage<EmailAlias>>(`/aliases${suffix}`)
+  getUsage: async (): Promise<UsageSummary> => {
+    const r = asRecord(await apiFetch<unknown>('/usage'))
+    return {
+      aliases_used: num(r.aliases_used),
+      aliases_limit: num(r.aliases_limit),
+      temp_inboxes_used: num(r.temp_inboxes_used),
+      temp_inboxes_limit: num(r.temp_inboxes_limit),
+      storage_used_bytes: num(r.storage_used_bytes),
+      storage_limit_bytes: num(r.storage_limit_bytes),
+    }
   },
-  createAlias: (payload: { domain?: string | null; local_part?: string | null; notes?: string | null }) =>
-    apiFetch<EmailAlias>('/aliases', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-      idempotencyKey: crypto.randomUUID(),
-    }),
-  updateAlias: (id: string, payload: { status?: 'active' | 'disabled'; notes?: string }) =>
-    apiFetch<EmailAlias>(`/aliases/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
-  burnAlias: (id: string, replace = false, tombstone = true) =>
-    apiFetch<{ burned: EmailAlias; replacement?: EmailAlias }>(
-      `/aliases/${encodeURIComponent(id)}/burn`,
-      {
+
+  // Aliases. Core GET /aliases returns permanent aliases only and accepts
+  // only `limit`; temporary inboxes live at GET /temporary-inboxes and
+  // there is no server-side `q`, so filter client-side.
+  listAliases: async (params?: {
+    kind?: 'permanent' | 'temporary'
+    q?: string
+  }): Promise<CursorPage<EmailAlias>> => {
+    const path =
+      params?.kind === 'temporary' ? '/temporary-inboxes' : '/aliases?limit=200'
+    const raw = await apiFetch<unknown>(path)
+    let items = itemsOf(raw).map(normalizeAlias)
+    const q = params?.q?.trim().toLowerCase()
+    if (q) {
+      items = items.filter(
+        (a) =>
+          a.address.toLowerCase().includes(q) ||
+          (a.notes ?? '').toLowerCase().includes(q),
+      )
+    }
+    return { items, next_cursor: null, has_more: false }
+  },
+  createAlias: async (payload: {
+    domain?: string | null
+    local_part?: string | null
+    notes?: string | null
+  }): Promise<EmailAlias> =>
+    normalizeAlias(
+      await apiFetch<unknown>('/aliases', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        idempotencyKey: crypto.randomUUID(),
+      }),
+    ),
+  updateAlias: async (
+    id: string,
+    payload: { status?: 'active' | 'disabled'; notes?: string },
+  ): Promise<EmailAlias> =>
+    normalizeAlias(
+      await apiFetch<unknown>(`/aliases/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
+    ),
+  burnAlias: async (
+    id: string,
+    replace = false,
+    tombstone = true,
+  ): Promise<{ burned: boolean; tombstoned: boolean; replacement: EmailAlias | null }> => {
+    const r = asRecord(
+      await apiFetch<unknown>(`/aliases/${encodeURIComponent(id)}/burn`, {
         method: 'POST',
         body: JSON.stringify({ replace, tombstone }),
-      },
-    ),
-  createSenderRule: (
+      }),
+    )
+    return {
+      burned: r.burned === true,
+      tombstoned: r.tombstoned === true,
+      replacement: r.replacement ? normalizeAlias(r.replacement) : null,
+    }
+  },
+  listSenderRules: async (aliasId: string): Promise<SenderRule[]> => {
+    const raw = await apiFetch<unknown>(
+      `/aliases/${encodeURIComponent(aliasId)}/rules`,
+    )
+    return itemsOf(raw).map(normalizeSenderRule)
+  },
+  createSenderRule: async (
     aliasId: string,
     rule: { match_field: string; match_pattern: string; action: string; priority?: number },
-  ) =>
-    apiFetch<SenderRule>(`/aliases/${encodeURIComponent(aliasId)}/rules`, {
-      method: 'POST',
-      body: JSON.stringify({
-        match_field: rule.match_field,
-        match_pattern: rule.match_pattern,
-        action: rule.action,
-        priority: rule.priority ?? 100,
+  ): Promise<SenderRule> =>
+    normalizeSenderRule(
+      await apiFetch<unknown>(`/aliases/${encodeURIComponent(aliasId)}/rules`, {
+        method: 'POST',
+        body: JSON.stringify({
+          match_field: rule.match_field,
+          match_pattern: rule.match_pattern,
+          action: rule.action,
+          priority: rule.priority ?? 100,
+        }),
       }),
-    }),
+    ),
   deleteSenderRule: (aliasId: string, ruleId: string) =>
     apiFetch<void>(
       `/aliases/${encodeURIComponent(aliasId)}/rules/${encodeURIComponent(ruleId)}`,
@@ -193,36 +556,54 @@ export const mailforgeApi = {
     ),
 
   // Temp inboxes
-  createTempInbox: (ttlSeconds: number) =>
-    apiFetch<EmailAlias>('/temporary-inboxes', {
-      method: 'POST',
-      body: JSON.stringify({ ttl_seconds: ttlSeconds }),
-      idempotencyKey: crypto.randomUUID(),
-    }),
+  createTempInbox: async (ttlSeconds: number): Promise<EmailAlias> =>
+    normalizeAlias(
+      await apiFetch<unknown>('/temporary-inboxes', {
+        method: 'POST',
+        body: JSON.stringify({ ttl_seconds: ttlSeconds }),
+        idempotencyKey: crypto.randomUUID(),
+      }),
+    ),
   deleteTempInbox: (id: string) =>
     apiFetch<void>(`/temporary-inboxes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  waitForOtp: (aliasId: string, timeoutSeconds = 30) => {
+  waitForOtp: async (aliasId: string, timeoutSeconds = 30): Promise<OtpInfo | null> => {
     const qs = new URLSearchParams({ for: 'otp', timeout: String(timeoutSeconds) })
-    return apiFetch<OtpInfo | null>(
+    const raw = await apiFetch<unknown>(
       `/temporary-inboxes/${encodeURIComponent(aliasId)}/wait?${qs.toString()}`,
     )
+    // On timeout Core returns {detected:false, code:null, status:'none'}.
+    return normalizeOtp(raw)
   },
 
-  // Messages
-  listMessages: (params?: {
+  // Messages. `unread` is its own boolean query param in Core, not a folder.
+  listMessages: async (params?: {
     folder?: MessageFolder | 'all' | 'unread'
     alias_id?: string
     q?: string
-  }) => {
+    cursor?: string
+    limit?: number
+  }): Promise<CursorPage<EmailMessageSummary>> => {
     const qs = new URLSearchParams()
-    if (params?.folder && params.folder !== 'all') qs.set('folder', params.folder)
+    if (params?.folder === 'unread') qs.set('unread', 'true')
+    else if (params?.folder && params.folder !== 'all') qs.set('folder', params.folder)
     if (params?.alias_id) qs.set('alias_id', params.alias_id)
-    if (params?.q) qs.set('q', params.q)
-    const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return apiFetch<CursorPage<EmailMessageSummary>>(`/messages${suffix}`)
+    if (params?.q) qs.set('q', params.q.slice(0, 120))
+    if (params?.cursor) qs.set('cursor', params.cursor)
+    qs.set('limit', String(Math.min(100, Math.max(1, params?.limit ?? 50))))
+    const raw = await apiFetch<unknown>(`/messages?${qs.toString()}`)
+    return pageOf(raw, normalizeMessageSummary)
   },
-  getMessage: (id: string) =>
-    apiFetch<EmailMessageDetail>(`/messages/${encodeURIComponent(id)}`),
+  getMessage: async (id: string): Promise<EmailMessageDetail> => {
+    const [detail, otp] = await Promise.allSettled([
+      apiFetch<unknown>(`/messages/${encodeURIComponent(id)}`),
+      apiFetch<unknown>(`/messages/${encodeURIComponent(id)}/otp`),
+    ])
+    if (detail.status === 'rejected') throw detail.reason
+    return normalizeMessageDetail(
+      detail.value,
+      otp.status === 'fulfilled' ? otp.value : undefined,
+    )
+  },
   updateMessage: (
     id: string,
     payload: {
@@ -239,11 +620,11 @@ export const mailforgeApi = {
     }),
   deleteMessage: (id: string) =>
     apiFetch<void>(`/messages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  bulkUpdateMessages: (
+  bulkUpdateMessages: async (
     ids: string[],
     action: 'read' | 'unread' | 'archive' | 'spam' | 'trash' | 'restore' | 'delete',
-  ) =>
-    Promise.all(
+  ): Promise<{ succeeded: number; failed: number }> => {
+    const results = await Promise.allSettled(
       ids.map((id) => {
         if (action === 'delete') {
           return apiFetch<void>(`/messages/${encodeURIComponent(id)}`, { method: 'DELETE' })
@@ -265,49 +646,107 @@ export const mailforgeApi = {
           body: JSON.stringify(payload),
         })
       }),
-    ).then(() => undefined),
+    )
+    const failed = results.filter((r) => r.status === 'rejected').length
+    return { succeeded: results.length - failed, failed }
+  },
 
   // OTPs
-  listOtps: (status?: 'confirmed' | 'possible') => {
+  listOtps: async (
+    status?: 'confirmed' | 'possible',
+  ): Promise<CursorPage<OtpInfo>> => {
     const suffix = status ? `?status=${encodeURIComponent(status)}` : ''
-    return apiFetch<CursorPage<OtpInfo>>(`/otps${suffix}`)
+    const raw = await apiFetch<unknown>(`/otps${suffix}`)
+    const items = itemsOf(raw)
+      .map(normalizeOtp)
+      .filter((o): o is OtpInfo => o !== null)
+    return { items, next_cursor: null, has_more: false }
   },
 
   // API keys
-  listApiKeys: () => apiFetch<ApiKeyItem[]>('/api-keys'),
-  createApiKey: (payload: { name: string; scopes: string[]; expires_in_days?: number }) =>
-    apiFetch<CreatedApiKeyResponse>('/api-keys', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  listApiKeys: async (): Promise<ApiKeyItem[]> => {
+    const raw = await apiFetch<unknown>('/api-keys')
+    return itemsOf(raw).map(normalizeApiKey)
+  },
+  createApiKey: async (payload: {
+    name: string
+    scopes: string[]
+    expires_in_days?: number
+  }): Promise<CreatedApiKeyResponse> => {
+    const raw = asRecord(
+      await apiFetch<unknown>('/api-keys', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    )
+    return {
+      ...normalizeApiKey(raw),
+      plaintext_key: str(raw.plaintext_key) || str(raw.key),
+    }
+  },
   revokeApiKey: (id: string) =>
     apiFetch<void>(`/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Webhooks
-  listWebhooks: () => apiFetch<WebhookItem[]>('/webhooks'),
-  createWebhook: (payload: {
+  listWebhooks: async (): Promise<WebhookItem[]> => {
+    const raw = await apiFetch<unknown>('/webhooks')
+    const hooks = itemsOf(raw).map(normalizeWebhook)
+    const deliveries = await Promise.allSettled(
+      hooks.map((hook) =>
+        apiFetch<unknown>(`/webhooks/${encodeURIComponent(hook.id)}/deliveries`),
+      ),
+    )
+    return hooks.map((hook, i) => ({
+      ...hook,
+      deliveries:
+        deliveries[i].status === 'fulfilled'
+          ? itemsOf((deliveries[i] as PromiseFulfilledResult<unknown>).value).map(
+              normalizeWebhookDelivery,
+            )
+          : [],
+    }))
+  },
+  createWebhook: async (payload: {
     url: string
     events: string[]
     include_otp: boolean
-  }) =>
-    apiFetch<WebhookItem>('/webhooks', {
-      method: 'POST',
-      body: JSON.stringify({
-        url: payload.url,
-        events: payload.events,
-        include_otp: payload.include_otp,
+  }): Promise<CreatedWebhook> => {
+    const raw = asRecord(
+      await apiFetch<unknown>('/webhooks', {
+        method: 'POST',
+        body: JSON.stringify({
+          url: payload.url,
+          events: payload.events,
+          include_otp: payload.include_otp,
+        }),
       }),
-    }),
-  updateWebhook: (id: string, payload: Partial<Pick<WebhookItem, 'enabled' | 'include_otp' | 'events'>>) =>
-    apiFetch<WebhookItem>(`/webhooks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
-  rotateWebhookSecret: (id: string) =>
-    apiFetch<{ secret_prefix: string; signing_secret: string }>(
-      `/webhooks/${encodeURIComponent(id)}/rotate-secret`,
-      { method: 'POST' },
+    )
+    return { ...normalizeWebhook(raw), signing_secret: str(raw.signing_secret) }
+  },
+  updateWebhook: async (
+    id: string,
+    payload: Partial<Pick<WebhookItem, 'enabled' | 'include_otp' | 'events'>>,
+  ): Promise<WebhookItem> =>
+    normalizeWebhook(
+      await apiFetch<unknown>(`/webhooks/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
     ),
+  rotateWebhookSecret: async (
+    id: string,
+  ): Promise<{ id: string; signing_secret: string; rotation_overlap_active: boolean }> => {
+    const r = asRecord(
+      await apiFetch<unknown>(`/webhooks/${encodeURIComponent(id)}/rotate-secret`, {
+        method: 'POST',
+      }),
+    )
+    return {
+      id: str(r.id),
+      signing_secret: str(r.signing_secret),
+      rotation_overlap_active: r.rotation_overlap_active === true,
+    }
+  },
   redeliverWebhook: (id: string, deliveryId: string) =>
     apiFetch<void>(
       `/webhooks/${encodeURIComponent(id)}/deliveries/${encodeURIComponent(deliveryId)}/redeliver`,
@@ -316,36 +755,54 @@ export const mailforgeApi = {
   deleteWebhook: (id: string) =>
     apiFetch<void>(`/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  // Account export/delete (UI preferences persist locally in localStorage)
+  // Account export/delete (UI preferences persist locally in localStorage).
+  // Core DELETE /account takes no body; do not transmit the password.
   exportAccountData: () => apiFetch<Record<string, unknown>>('/account/export', { method: 'POST' }),
-  deleteAccount: (password: string) =>
-    apiFetch<void>('/account', {
-      method: 'DELETE',
-      body: JSON.stringify({ password }),
-    }),
+  deleteAccount: () => apiFetch<void>('/account', { method: 'DELETE' }),
 
   // MFA (TOTP + recovery codes)
-  getMfaStatus: () =>
-    apiFetch<{
-      totp_enabled: boolean
-      passkey_count: number
-      recovery_codes_remaining: number
-      webauthn_available: boolean
-    }>('/mfa/status'),
+  getMfaStatus: async (): Promise<{
+    totp_enabled: boolean
+    passkey_count: number
+    recovery_codes_remaining: number
+    webauthn_available: boolean
+  }> => {
+    const r = asRecord(await apiFetch<unknown>('/mfa/status'))
+    return {
+      totp_enabled: r.totp_enabled === true,
+      passkey_count: num(r.passkeys_count, num(r.passkey_count)),
+      recovery_codes_remaining: num(r.recovery_codes_remaining),
+      webauthn_available: r.webauthn_available === true,
+    }
+  },
   setupTotp: (label = 'Authenticator') =>
     apiFetch<{ id: string; secret: string; otpauth_uri: string }>('/mfa/totp/setup', {
       method: 'POST',
       body: JSON.stringify({ label }),
     }),
-  verifyTotp: (code: string) =>
-    apiFetch<{ verified: boolean; recovery_codes: string[] }>('/mfa/totp/verify', {
-      method: 'POST',
-      body: JSON.stringify({ code }),
-    }),
+  verifyTotp: async (
+    code: string,
+  ): Promise<{ verified: boolean; recovery_codes: string[] }> => {
+    const r = asRecord(
+      await apiFetch<unknown>('/mfa/totp/verify', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      }),
+    )
+    return {
+      verified: r.verified === true,
+      // Recovery codes are only returned on first activation.
+      recovery_codes: Array.isArray(r.recovery_codes)
+        ? r.recovery_codes.map((c) => String(c))
+        : [],
+    }
+  },
   disableTotp: (code: string) =>
-    apiFetch<{ disabled: boolean }>('/mfa/totp/disable', {
+    apiFetch<{ totp_enabled: boolean }>('/mfa/totp/disable', {
       method: 'POST',
-      body: JSON.stringify({ code }),
+      // Core checks `code` as TOTP first and only falls through to
+      // `recovery_code` when `code` is absent.
+      body: JSON.stringify(/^\d{6}$/.test(code.trim()) ? { code: code.trim() } : { recovery_code: code.trim() }),
     }),
   regenerateRecoveryCodes: (code: string) =>
     apiFetch<{ recovery_codes: string[] }>('/mfa/recovery-codes/regenerate', {
@@ -374,15 +831,29 @@ export const mailforgeApi = {
     }),
 
   // Phase 10 custom domains
-  listDomains: () =>
-    apiFetch<{
-      items: Array<{
-        id: string
-        domain: string
-        status: string
-        verification_token?: string
-      }>
-    }>('/domains'),
+  listDomains: async (): Promise<{
+    items: Array<{
+      id: string
+      domain: string
+      status: string
+      verification_token?: string
+      dns_records: Array<Record<string, unknown>>
+    }>
+  }> => {
+    const raw = await apiFetch<unknown>('/domains')
+    return {
+      items: itemsOf(raw).map((r) => ({
+        id: str(r.id),
+        domain: str(r.domain),
+        status: str(r.status),
+        verification_token:
+          str(r.verification_token) || str(r.verification_txt) || undefined,
+        dns_records: Array.isArray(r.dns_records)
+          ? (r.dns_records as Array<Record<string, unknown>>)
+          : [],
+      })),
+    }
+  },
   createDomain: (domain: string) =>
     apiFetch<{ id: string; domain: string; status: string }>('/domains', {
       method: 'POST',
@@ -395,17 +866,84 @@ export const mailforgeApi = {
   deleteDomain: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/domains/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  // Admin
-  getAdminOverview: () => apiFetch<AdminOverview>('/admin/overview'),
-  updateKillSwitches: (payload: {
+  // Admin. Core splits this across /admin/overview, /admin/users,
+  // /admin/abuse-reports and /admin/audit-logs.
+  getAdminOverview: async (): Promise<AdminOverview> => {
+    const [overview, users, abuse, audit] = await Promise.allSettled([
+      apiFetch<unknown>('/admin/overview'),
+      apiFetch<unknown>('/admin/users'),
+      apiFetch<unknown>('/admin/abuse-reports'),
+      apiFetch<unknown>('/admin/audit-logs'),
+    ])
+    if (overview.status === 'rejected') throw overview.reason
+    const o = asRecord(overview.value)
+    const ks = asRecord(o.kill_switches)
+    return {
+      users_count: num(o.users_count),
+      aliases_count: num(o.aliases_count),
+      tombstones_count: num(o.tombstones_count),
+      open_abuse_reports: num(o.open_abuse_reports),
+      kill_switches: {
+        signups_paused: ks.signups_paused === true,
+        temp_inboxes_paused: ks.temp_inboxes_paused === true,
+        paused_domains: Array.isArray(ks.paused_domains)
+          ? ks.paused_domains.map((d) => String(d))
+          : [],
+      },
+      users:
+        users.status === 'fulfilled'
+          ? itemsOf(users.value).map((u) => ({
+              id: str(u.id),
+              email: str(u.email),
+              status: u.is_active === false ? ('suspended' as const) : ('active' as const),
+              is_admin: u.is_admin === true,
+              is_verified: u.is_verified === true,
+              display_name: typeof u.display_name === 'string' ? u.display_name : null,
+            }))
+          : [],
+      abuse_reports:
+        abuse.status === 'fulfilled'
+          ? itemsOf(abuse.value).map((r) => ({
+              id: str(r.id),
+              target_address: str(r.reported_address) || str(r.target_address),
+              reason: str(r.category) || str(r.reason),
+              status: str(r.status, 'open'),
+              created_at: str(r.created_at),
+            }))
+          : [],
+      audit_logs:
+        audit.status === 'fulfilled'
+          ? itemsOf(audit.value).map((l) => ({
+              id: str(l.id),
+              actor: str(l.actor_type) || str(l.actor),
+              action: str(l.action),
+              target:
+                [str(l.target_type), str(l.target_id)].filter(Boolean).join(':') ||
+                str(l.target),
+              created_at: str(l.created_at),
+            }))
+          : [],
+    }
+  },
+  updateKillSwitches: async (payload: {
     signups_paused?: boolean | null
     temp_inboxes_paused?: boolean | null
     paused_domains?: string[] | null
-  }) =>
-    apiFetch<AdminOverview['kill_switches']>('/admin/kill-switches', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }): Promise<AdminOverview['kill_switches']> => {
+    const ks = asRecord(
+      await apiFetch<unknown>('/admin/kill-switches', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    )
+    return {
+      signups_paused: ks.signups_paused === true,
+      temp_inboxes_paused: ks.temp_inboxes_paused === true,
+      paused_domains: Array.isArray(ks.paused_domains)
+        ? ks.paused_domains.map((d) => String(d))
+        : [],
+    }
+  },
   setUserStatus: (userId: string, status: 'active' | 'suspended') =>
     apiFetch<void>(`/admin/users/${encodeURIComponent(userId)}/suspend`, {
       method: 'POST',
@@ -420,6 +958,8 @@ export function useMailForgeEvents(
   onEvent: (eventType: string, payload: unknown) => void,
 ): SseStatus {
   const [status, setStatus] = useState<SseStatus>(enabled ? 'connecting' : 'disconnected')
+  const handlerRef = useRef(onEvent)
+  handlerRef.current = onEvent
 
   useEffect(() => {
     if (!enabled || typeof EventSource === 'undefined') {
@@ -430,17 +970,20 @@ export function useMailForgeEvents(
     const source = new EventSource(`${getApiBaseUrl()}/events`, { withCredentials: true })
 
     source.onopen = () => setStatus('connected')
-    source.onerror = () => setStatus('disconnected')
+    source.onerror = () => {
+      // EventSource auto-reconnects; only report fully closed as offline.
+      setStatus(source.readyState === EventSource.CLOSED ? 'disconnected' : 'connecting')
+    }
 
     const handleMessage = (event: MessageEvent) => {
       try {
-        onEvent(event.type, JSON.parse(event.data))
+        handlerRef.current(event.type, JSON.parse(event.data))
       } catch {
-        onEvent(event.type, event.data)
+        handlerRef.current(event.type, event.data)
       }
     }
 
-    const types = ['message.received', 'otp.detected', 'alias.updated', 'quota.warning']
+    const types = ['connected', 'message.received', 'otp.detected', 'alias.updated', 'quota.warning']
     for (const type of types) {
       source.addEventListener(type, handleMessage)
     }
@@ -451,7 +994,7 @@ export function useMailForgeEvents(
       }
       source.close()
     }
-  }, [enabled, onEvent])
+  }, [enabled])
 
   return status
 }

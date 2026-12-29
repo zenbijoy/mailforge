@@ -133,6 +133,14 @@ _FONT_TINY_RE = re.compile(
 )
 
 
+_BG_ANY_RE = re.compile(r"(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)", re.IGNORECASE)
+_OFFSCREEN_RE = re.compile(
+    r"(?:^|;)\s*(?:left|top|margin-left|margin-top)\s*:\s*-\s*[1-9]\d{2,}(?:px|pt|em|rem)\b"
+    r"|(?:^|;)\s*clip\s*:\s*rect\(\s*0",
+    re.IGNORECASE,
+)
+
+
 def _is_hidden_style(style: str) -> bool:
     if not style:
         return False
@@ -140,9 +148,15 @@ def _is_hidden_style(style: str) -> bool:
         return True
     if _ZERO_BOX_RE.search(style) and _OVERFLOW_HIDDEN_RE.search(style):
         return True
-    if _COLOR_WHITE_RE.search(style) and _BG_WHITE_RE.search(style):
-        return True
+    if _COLOR_WHITE_RE.search(style):
+        # White text is a classic hidden-preheader trick. It is only
+        # visible when the same element sets a non-white background.
+        bg = _BG_ANY_RE.search(style)
+        if bg is None or _BG_WHITE_RE.search(style):
+            return True
     if _FONT_TINY_RE.search(style):
+        return True
+    if _OFFSCREEN_RE.search(style):
         return True
     return False
 

@@ -1,6 +1,7 @@
 import { Context } from 'hono';
 
 import { getJsonObjectValue } from '../utils';
+import { OUTBOUND_DISABLED_MESSAGE } from '../utils/address_policy';
 import {
     decryptRedeemResult,
     isRedeemType,
@@ -87,6 +88,9 @@ const createRedeemCodes = async (c: Context<HonoCustomType>) => {
     ) {
         return c.text('Invalid redemption code data', 400);
     }
+    if (redeem_type === RedeemType.SendBalance) {
+        return c.text(OUTBOUND_DISABLED_MESSAGE, 403);
+    }
     const redeemValue = parseRedeemValue(c, redeem_type, value);
     if (!redeemValue) return c.text('Invalid redemption code data', 400);
     const expiresAt = normalizeExpiresAt(expires_at);
@@ -119,6 +123,9 @@ const updateRedeemCode = async (c: Context<HonoCustomType>) => {
         || !validateValue(value)
     ) {
         return c.text('Invalid redemption code data', 400);
+    }
+    if (redeem_type === RedeemType.SendBalance) {
+        return c.text(OUTBOUND_DISABLED_MESSAGE, 403);
     }
     const redeemValue = parseRedeemValue(c, redeem_type, value);
     if (!redeemValue) return c.text('Invalid redemption code data', 400);

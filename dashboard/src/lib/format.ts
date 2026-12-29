@@ -36,6 +36,6 @@ export function formatCountdown(expiresAtIso: string | null | undefined, nowMs =
 }
 
 export function pct(used: number, limit: number): number {
-  if (limit <= 0) return 0
+  if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) return 0
   return Math.min(100, Math.round((used / limit) * 100))
 }

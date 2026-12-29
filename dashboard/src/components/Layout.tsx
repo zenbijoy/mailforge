@@ -97,6 +97,7 @@ export function Layout({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerOpen(false)
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setPaletteOpen((v) => !v)
@@ -142,6 +143,7 @@ export function Layout({
                 key={item.id}
                 type="button"
                 onClick={() => handleNav(item.id)}
+                aria-current={active ? 'page' : undefined}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 rounded text-sm font-medium transition-colors ${
                   active
                     ? 'bg-[var(--mf-accent-soft)] text-[var(--mf-accent)] border-l-2 border-[var(--mf-accent)]'
@@ -164,6 +166,7 @@ export function Layout({
                 key={item.id}
                 type="button"
                 onClick={() => handleNav(item.id)}
+                aria-current={active ? 'page' : undefined}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 rounded text-sm font-medium transition-colors ${
                   active
                     ? 'bg-[var(--mf-accent-soft)] text-[var(--mf-accent)] border-l-2 border-[var(--mf-accent)]'
@@ -208,6 +211,12 @@ export function Layout({
 
   return (
     <div className="min-h-screen flex mf-canvas text-[var(--mf-text)]">
+      <a
+        href="#mf-main"
+        className="sr-only focus:not-sr-only focus:absolute focus:z-[60] focus:px-3 focus:py-2 focus:bg-[var(--mf-surface)] focus:text-[var(--mf-accent)] text-xs font-medium"
+      >
+        Skip to content
+      </a>
       {/* Signature ultra-slim 64px desktop Instrument Rail */}
       <aside
         className="hidden lg:flex flex-col items-center w-16 shrink-0 border-r border-[var(--mf-border)] bg-[var(--mf-surface)] py-3 gap-2 sticky top-0 h-screen"
@@ -232,6 +241,7 @@ export function Layout({
                 key={item.id}
                 type="button"
                 onClick={() => handleNav(item.id)}
+                aria-current={active ? 'page' : undefined}
                 title={t(item.label)}
                 aria-label={t(item.label)}
                 className={`relative w-full h-10 rounded-md grid place-items-center transition-colors ${
@@ -258,6 +268,7 @@ export function Layout({
                 key={item.id}
                 type="button"
                 onClick={() => handleNav(item.id)}
+                aria-current={active ? 'page' : undefined}
                 title={t(item.label)}
                 aria-label={t(item.label)}
                 className={`relative w-full h-9 rounded-md grid place-items-center transition-colors ${
@@ -420,7 +431,7 @@ export function Layout({
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">{children}</main>
+        <main id="mf-main" className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">{children}</main>
 
         <footer className="hidden sm:flex items-center justify-between px-6 py-2.5 border-t border-[var(--mf-border)] bg-[var(--mf-surface)]/70 text-[10px] mf-mono uppercase tracking-wider text-[var(--mf-text-muted)]">
           <span className="inline-flex items-center gap-1.5">

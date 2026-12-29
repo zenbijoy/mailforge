@@ -5,6 +5,7 @@ import { formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import type { EmailAlias, OtpInfo } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface OtpCenterPageProps {
   t: (key: I18nKey) => string
@@ -22,11 +23,14 @@ export function OtpCenterPage({ t, refreshTick, initialOtps, onOpenMessage, onTo
   const [loading, setLoading] = useState(!initialOtps)
   const [waiting, setWaiting] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
 
   useEffect(() => {
     if (initialOtps) return
     let active = true
     setLoading(true)
+    setLoadError(false)
     Promise.all([
       mailforgeApi.listOtps(filter === 'all' ? undefined : filter),
       mailforgeApi.listAliases({ kind: 'temporary' }),
@@ -39,14 +43,14 @@ export function OtpCenterPage({ t, refreshTick, initialOtps, onOpenMessage, onTo
           setSelectedInboxId(tempRes.items[0].id)
         }
       })
-      .catch(() => {})
+      .catch(() => { if (active) setLoadError(true) })
       .finally(() => {
         if (active) setLoading(false)
       })
     return () => {
       active = false
     }
-  }, [filter, refreshTick, initialOtps])
+  }, [filter, refreshTick, initialOtps, reloadTick])
 
   const handleCopy = async (otp: OtpInfo) => {
     try {
@@ -132,7 +136,9 @@ export function OtpCenterPage({ t, refreshTick, initialOtps, onOpenMessage, onTo
         ))}
       </div>
 
-      {loading ? (
+      {loadError && !loading ? (
+        <LoadError message={t('loadFailed')} retryLabel={t('retry')} onRetry={() => setReloadTick((v) => v + 1)} />
+      ) : loading ? (
         <div className="mf-card p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
       ) : otps.length === 0 ? (
         <div className="mf-card p-10 text-center text-sm text-[var(--mf-text-muted)]">{t('noOtpsYet')}</div>
@@ -145,7 +151,7 @@ export function OtpCenterPage({ t, refreshTick, initialOtps, onOpenMessage, onTo
                   <p className="text-2xl font-bold tracking-widest mf-mono">{otp.code}</p>
                   <p className="text-xs text-[var(--mf-text-muted)] truncate mt-1">{otp.subject}</p>
                   <p className="text-xs text-[var(--mf-text-muted)] truncate">
-                    {otp.sender} → <span className="mf-mono">{otp.alias_address}</span>
+                    {otp.sender}{otp.alias_address ? <> → <span className="mf-mono">{otp.alias_address}</span></> : null}
                   </p>
                 </div>
                 <StatusBadge

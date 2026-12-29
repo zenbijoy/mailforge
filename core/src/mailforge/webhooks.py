@@ -31,6 +31,8 @@ _TEST_NET_2 = ipaddress.ip_network("198.51.100.0/24")
 _TEST_NET_3 = ipaddress.ip_network("203.0.113.0/24")
 _BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
 _NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_SITE_LOCAL_NET = ipaddress.ip_network("fec0::/10")  # deprecated site-local; is_private misses it
 
 
 class SSRFBlockedError(ValueError):
@@ -55,8 +57,17 @@ class WebhookDispatchResult:
 
 def is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Reject private, loopback, link-local, CGNAT, multicast, reserved, and mapped IPs."""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return is_forbidden_ip(ip.ipv4_mapped)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return is_forbidden_ip(ip.ipv4_mapped)
+        # Transition mechanisms embed an IPv4 destination; judge that address.
+        if ip.sixtofour is not None and is_forbidden_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and is_forbidden_ip(ip.teredo[1]):
+            return True
+        if ip in _NAT64_LOCAL_NET:
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return is_forbidden_ip(embedded)
     if (
         ip.is_private
         or ip.is_loopback
@@ -76,7 +87,7 @@ def is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         ):
             return True
     else:
-        if ip in _NAT64_NET:
+        if ip in _NAT64_NET or ip in _SITE_LOCAL_NET:
             return True
     return False
 
@@ -104,28 +115,46 @@ def validate_webhook_url(
     if len(url) > 1024:
         raise SSRFBlockedError("Webhook URL exceeds 1024 characters.")
 
-    parts = urlsplit(url.strip())
+    try:
+        parts = urlsplit(url.strip())
+        # Accessing .port raises ValueError for out-of-range/non-numeric ports.
+        raw_port = parts.port
+        username, password = parts.username, parts.password
+        raw_hostname = parts.hostname
+    except ValueError as exc:
+        raise SSRFBlockedError("Webhook URL is malformed.") from exc
     if parts.scheme.lower() != "https":
         raise SSRFBlockedError("Webhook URL must use HTTPS.")
-    if parts.username or parts.password:
+    if username or password:
         raise SSRFBlockedError("Webhook URL must not contain embedded credentials.")
-    hostname = (parts.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
+    hostname = (raw_hostname or "").strip().lower().rstrip(".")
+    if not hostname or "%" in hostname:
         raise SSRFBlockedError("Webhook URL must include a valid hostname.")
     if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".local"):
         raise SSRFBlockedError("Loopback and local hostnames are blocked.")
 
-    port = parts.port if parts.port is not None else 443
+    port = raw_port if raw_port is not None else 443
     if port != 443:
         raise SSRFBlockedError("Webhook URL must use port 443.")
 
     # Direct IP literal check first (avoids unnecessary DNS lookup).
+    # SSRFBlockedError is a ValueError subclass, so it must not be caught
+    # by the "not an IP literal" branch below.
     try:
-        literal_ip = ipaddress.ip_address(hostname)
+        literal_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
+            hostname
+        )
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
         if is_forbidden_ip(literal_ip):
             raise SSRFBlockedError("Webhook IP address is forbidden.")
         resolved_ips = [str(literal_ip)]
-    except ValueError:
+    else:
+        # Reject non-canonical numeric hosts (2130706433, 0x7f000001,
+        # 0177.0.0.1) that some resolvers interpret as IPv4 addresses.
+        if all(ch in "0123456789." for ch in hostname) or hostname.lower().startswith("0x"):
+            raise SSRFBlockedError("Webhook hostname is a non-canonical IP address.")
         try:
             resolved_ips = list(resolver(hostname, port))
         except OSError as exc:
@@ -285,6 +314,7 @@ async def deliver_webhook(
     extensions: dict[str, Any] = {"sni_hostname": target.hostname}
     client_kwargs: dict[str, Any] = {
         "follow_redirects": False,
+        "trust_env": False,
         "timeout": httpx.Timeout(timeout_seconds),
     }
     if transport is not None:

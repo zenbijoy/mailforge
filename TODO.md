@@ -48,7 +48,7 @@
 
 ## Phase 6 — Developer platform (complete & verified locally)
 - [x] Scoped `mf_live_` API keys (7 scopes), cursor pagination, `problem+json`, `Idempotency-Key`, `X-RateLimit-*`
-- [x] Full `/api/v1` (**`53` OpenAPI paths**, `core/openapi.json`, incl. `/auth/sessions*`, `/otps`, `/mfa/*`, `/domains*`) + `wait?for=otp&timeout=...` + SSE `/events`
+- [x] Full `/api/v1` (**`55` OpenAPI paths**, `core/openapi.json`, incl. `/auth/sessions*`, `/otps`, `/mfa/*`, `/domains*`) + `wait?for=otp&timeout=...` + SSE `/events`
 - [x] Standard Webhooks HMAC-SHA256 + outbox + retries + rotation + strict SSRF guard (HTTPS:443, private/link-local/CGNAT/IPv6/redirect blocked)
 - [x] OpenAPI-generated cross-tenant **404** isolation sweep passed (`core`: **`51 passed, 1 skipped`**, `ruff` clean; skip = `@pytest.mark.postgres_rls`)
 - [x] Python & TypeScript SDKs, `mailforge` CLI, FastMCP server (strictly 3 safe read/temp-inbox tools w/ untrusted-data notices) — verified aligned w/ `core/openapi.json`

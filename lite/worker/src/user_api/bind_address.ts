@@ -239,43 +239,39 @@ const UserBindAddressModule = {
         if (!db_user_address_id) return c.text(msgs.AddressNotBindedMsg, 400)
         // unbind telegram address
         await unbindTelegramByAddress(c, address);
-        // unbind user address
+        // Atomic transfer in one D1 batch (transaction): the old sequence
+        // deleted the address row with no tombstone and recreated it in
+        // separate statements, so a failure in between left the name
+        // unowned and re-claimable by anyone. Recreating the row (new id,
+        // password cleared) also revokes the previous owner's address JWT.
+        // The address delete is guarded on no binding remaining, and the
+        // final bind insert fails (rolling everything back) if the name
+        // was not actually freed.
         try {
-            const { success } = await c.env.DB.prepare(
-                `DELETE FROM users_address where user_id = ? and address_id = ?`
-            ).bind(user_id, address_id).run();
-            if (!success) {
-                return c.text(msgs.OperationFailedMsg, 500)
-            }
-        } catch (e) {
-            return c.text(msgs.OperationFailedMsg, 500)
-        }
-        // delete address
-        await c.env.DB.prepare(
-            `DELETE FROM address WHERE id = ? `
-        ).bind(address_id).run();
-        // new address
-        const { success: newAddressSuccess } = await (expiresAt === null
-            ? c.env.DB.prepare(`INSERT INTO address(name) VALUES(?)`).bind(address)
-            : c.env.DB.prepare(`INSERT INTO address(name, expires_at) VALUES(?, ?)`).bind(address, expiresAt)
-        ).run();
-        if (!newAddressSuccess) {
-            throw new Error(msgs.FailedCreateAddressMsg)
-        }
-        await updateAddressUpdatedAt(c, address);
-        // find new address id
-        const new_address_id = await c.env.DB.prepare(
-            `SELECT id FROM address WHERE name = ?`
-        ).bind(address).first<number | null | undefined>("id");
-        if (!new_address_id) {
-            throw new Error(msgs.OperationFailedMsg)
-        }
-        // bind
-        try {
-            const { success } = await c.env.DB.prepare(
-                `INSERT INTO users_address (user_id, address_id) VALUES (?, ?)`
-            ).bind(target_user_id, new_address_id).run();
-            if (!success) {
+            const results = await c.env.DB.batch([
+                c.env.DB.prepare(
+                    `DELETE FROM users_address WHERE user_id = ? AND address_id = ?`
+                ).bind(user_id, address_id),
+                c.env.DB.prepare(
+                    `DELETE FROM address WHERE id = ? AND name = ? `
+                    + `AND NOT EXISTS (SELECT 1 FROM users_address WHERE address_id = ?)`
+                ).bind(address_id, address, address_id),
+                expiresAt === null
+                    ? c.env.DB.prepare(
+                        `INSERT INTO address(name) SELECT ? `
+                        + `WHERE NOT EXISTS (SELECT 1 FROM address WHERE name = ?)`
+                    ).bind(address, address)
+                    : c.env.DB.prepare(
+                        `INSERT INTO address(name, expires_at) SELECT ?, ? `
+                        + `WHERE NOT EXISTS (SELECT 1 FROM address WHERE name = ?)`
+                    ).bind(address, expiresAt, address),
+                c.env.DB.prepare(
+                    `INSERT INTO users_address (user_id, address_id) `
+                    + `SELECT ?, id FROM address WHERE name = ?`
+                ).bind(target_user_id, address),
+            ]);
+            const changes = results.map((result) => result.meta?.changes ?? 0);
+            if (!results.every((result) => result.success) || changes.some((count) => count !== 1)) {
                 return c.text(msgs.OperationFailedMsg, 500)
             }
         } catch (e) {
@@ -285,6 +281,7 @@ const UserBindAddressModule = {
             }
             return c.text(msgs.OperationFailedMsg, 500)
         }
+        await updateAddressUpdatedAt(c, address);
         return c.json({ success: true })
     }
 }

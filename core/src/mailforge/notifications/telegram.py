@@ -136,7 +136,9 @@ async def send_telegram_alert(
         if client is not None:
             resp = await _do_post(client)
         else:
-            async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as http:
+            async with httpx.AsyncClient(
+                follow_redirects=False, timeout=timeout, trust_env=False
+            ) as http:
                 resp = await _do_post(http)
     except httpx.TimeoutException as exc:
         return TelegramDeliveryResult(

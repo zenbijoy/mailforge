@@ -40,11 +40,19 @@ class Settings(BaseSettings):
     # Inbound HMAC secret for /internal/v1/ingest
     ingest_hmac_secret: str | None = None
 
+    # Authentication-Results is sender-forgeable unless it was stamped by
+    # our own receiving hop. Only trust it when this authserv-id matches
+    # the header's first token; unset means SPF/DKIM/DMARC stay "none".
+    trusted_authserv_id: str | None = None
+
+    # Only trust CF-Connecting-IP when actually behind Cloudflare.
+    trust_proxy_headers: bool = False
+
     # Session cookies (ADR-007: HttpOnly, Secure, SameSite=Lax, no JWT refresh)
     session_cookie_name: str = "mf_session"
     csrf_cookie_name: str = "mf_csrf"
     csrf_header_name: str = "X-CSRF-Token"
-    session_ttl_seconds: int = 60 * 60 * 24 * 7  # 7 days
+    session_ttl_seconds: int = Field(default=60 * 60 * 24 * 7, ge=300, le=60 * 60 * 24 * 90)
     cookie_secure: bool = True
     cookie_domain: str | None = None
 
@@ -54,18 +62,25 @@ class Settings(BaseSettings):
     security_txt_expires: str = "2027-12-31T00:00:00.000Z"
 
     # Rate / quota defaults
-    max_aliases_per_user: int = 100
-    max_storage_bytes_per_user: int = 100 * 1024 * 1024  # 100 MiB
+    max_aliases_per_user: int = Field(default=100, ge=1, le=100_000)
+    max_storage_bytes_per_user: int = Field(default=100 * 1024 * 1024, ge=1)
 
     @field_validator("managed_domains", mode="before")
     @classmethod
     def _parse_domains(cls, value: object) -> list[str]:
-        return [d.lower() for d in _parse_str_list(value)]
+        domains = [d.lower().rstrip(".") for d in _parse_str_list(value)]
+        if not domains:
+            raise ValueError("MF_MANAGED_DOMAINS must contain at least one domain")
+        return domains
 
     @field_validator("allowed_origins", mode="before")
     @classmethod
     def _parse_origins(cls, value: object) -> list[str]:
-        return _parse_str_list(value)
+        origins = _parse_str_list(value)
+        # Credentialed CORS with a wildcard origin would reflect any site.
+        if "*" in origins:
+            raise ValueError("MF_ALLOWED_ORIGINS must not contain '*' (credentialed CORS)")
+        return origins
 
     def get_master_kek(self) -> bytes:
         """Return 32-byte master KEK; fail closed in staging/prod if unset."""

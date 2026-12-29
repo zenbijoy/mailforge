@@ -94,7 +94,16 @@ export const buildTombstoneRecord = (
 };
 
 export const isDisabledOutboundRoute = (rawPath: string): boolean => {
-    const path = rawPath.replace(/\/+$/, "") || "/";
+    // Normalize before matching so encoded / duplicate-slash / case
+    // variants cannot slip past the middleware if the router decodes or
+    // normalizes them into a registered outbound route.
+    let decoded = rawPath;
+    try {
+        decoded = decodeURIComponent(rawPath);
+    } catch {
+        // Malformed percent-encoding: match on the raw path.
+    }
+    const path = decoded.toLowerCase().replace(/\/{2,}/g, "/").replace(/\/+$/, "") || "/";
     if (
         path === "/api/send_mail" || path.startsWith("/api/send_mail/")
         || path === "/external/api/send_mail" || path.startsWith("/external/api/send_mail/")
@@ -108,7 +117,10 @@ export const isDisabledOutboundRoute = (rawPath: string): boolean => {
     ) {
         return true;
     }
-    if (/^\/user_api\/address\/[^/]+\/(?:send_mail|request_send_mail_access)(?:\/.*)?$/.test(path)) {
+    // Includes the per-address send settings route (LITE_HARDENING_SPEC
+    // L2-01): it exposes send_balance/send_access_status and was still
+    // registered while every other outbound route was disabled.
+    if (/^\/user_api\/address\/[^/]+\/(?:send_mail|request_send_mail_access|settings)(?:\/.*)?$/.test(path)) {
         return true;
     }
     return false;
@@ -143,6 +155,11 @@ export const evaluateInboundRecipient = async (
     const normalized = normalizeAddress(rawTo);
     if (!normalized) {
         return { allowed: false, reason: "Recipient address does not exist" };
+    }
+    // Reserved recipients (postmaster@, abuse@, brands, ...) must never be
+    // a Lite inbox, even if a pre-hardening row exists in `address`.
+    if (isReservedLocalPart(normalized.baseLocalPart)) {
+        return { allowed: false, reason: "Recipient address does not exist", normalized };
     }
     try {
         if (await checks.isTombstoned(normalized.addressNormalized)) {
@@ -183,6 +200,9 @@ const NORMALIZED_LOCAL_EXPR =
 
 const NORMALIZED_DOMAIN_EXPR = "lower(trim(substr(name, instr(name, '@') + 1)))";
 
+/** SQL expression for an `address` row's canonical (+tag-stripped, lowercased) name. */
+export const CANONICAL_ADDRESS_EXPR = `${NORMALIZED_LOCAL_EXPR} || '@' || ${NORMALIZED_DOMAIN_EXPR}`;
+
 /**
  * Build a D1 SQL statement that atomically copies matching `address` rows into
  * `address_tombstone` before they are deleted in the same `env.DB.batch([...])`.
@@ -195,4 +215,57 @@ export const buildTombstoneInsertSql = (condition: string): string => {
         + `${NORMALIZED_DOMAIN_EXPR}, `
         + `CAST(id AS TEXT), ? `
         + `FROM address WHERE ${condition} AND instr(name, '@') > 1`;
+};
+
+/**
+ * Read a raw email stream with a hard byte cap, returning null as soon as
+ * the cap is exceeded instead of buffering an unbounded body first and
+ * measuring it afterwards (rawSize is sender/transport metadata and must
+ * not be the only thing standing between us and memory exhaustion).
+ */
+export const readStreamBytesCapped = async (
+    stream: ReadableStream<Uint8Array>,
+    maxBytes: number,
+): Promise<Uint8Array | null> => {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            total += value.byteLength;
+            if (total > maxBytes) {
+                await reader.cancel().catch(() => undefined);
+                return null;
+            }
+            chunks.push(value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return merged;
+};
+
+/**
+ * Admin custom-SQL cleanup must never delete `address` rows (that bypasses
+ * the atomic tombstone write, making the name reusable) or purge
+ * `address_tombstone` (tombstones are permanent, Rule 4 / L4-03).
+ * Returns true when the DELETE target is one of those tables, including
+ * quoted / bracketed / schema-qualified spellings.
+ */
+export const isForbiddenCustomCleanupSql = (sql: string): boolean => {
+    const match = /^\s*delete\s+from\s+(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))(?:\s*\.\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*)))?/i
+        .exec(sql);
+    if (!match) return false;
+    const table = (match[5] || match[6] || match[7] || match[8]
+        || match[1] || match[2] || match[3] || match[4] || "").toLowerCase();
+    return table === "address" || table === "address_tombstone";
 };

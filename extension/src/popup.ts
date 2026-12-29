@@ -3,6 +3,7 @@ import {
   createRandomAlias,
   createTempInbox24h,
   extractSafeHostname,
+  originPatternForBaseUrl,
   validateApiKey,
   validateBaseUrl,
   type CreatedAliasRecord,
@@ -21,6 +22,7 @@ const settingsPanel = document.getElementById('settings-panel') as HTMLDetailsEl
 const settingsForm = document.getElementById('settings-form') as HTMLFormElement
 const baseUrlInput = document.getElementById('base-url') as HTMLInputElement
 const apiKeyInput = document.getElementById('api-key') as HTMLInputElement
+const btnClearSettings = document.getElementById('btn-clear-settings') as HTMLButtonElement
 
 function setStatus(kind: 'ok' | 'error' | '', text: string) {
   if (!text) {
@@ -32,19 +34,45 @@ function setStatus(kind: 'ok' | 'error' | '', text: string) {
   statusEl.hidden = false
   statusEl.textContent = text
   statusEl.className = `status ${kind}`.trim()
+  statusEl.setAttribute('role', kind === 'error' ? 'alert' : 'status')
 }
 
 async function getConfig(): Promise<ExtensionConfig | null> {
   const stored = await chrome.storage.local.get(STORAGE_CONFIG_KEY)
   const cfg = stored[STORAGE_CONFIG_KEY] as ExtensionConfig | undefined
   if (!cfg?.baseUrl || !cfg?.apiKey) return null
-  return cfg
+  try {
+    return { baseUrl: validateBaseUrl(cfg.baseUrl), apiKey: validateApiKey(cfg.apiKey) }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Without a host permission the popup's fetch is CORS-blocked (Core does
+ * not allow extension origins). Request access to exactly the origin the
+ * user configured; must be called from a user gesture.
+ */
+async function ensureHostPermission(baseUrl: string): Promise<boolean> {
+  try {
+    const pattern = originPatternForBaseUrl(baseUrl)
+    if (await chrome.permissions.contains({ origins: [pattern] })) return true
+    return await chrome.permissions.request({ origins: [pattern] })
+  } catch {
+    return false
+  }
 }
 
 async function getRecent(): Promise<CreatedAliasRecord[]> {
   const stored = await chrome.storage.local.get(STORAGE_RECENT_KEY)
   const list = stored[STORAGE_RECENT_KEY]
-  return Array.isArray(list) ? (list as CreatedAliasRecord[]) : []
+  if (!Array.isArray(list)) return []
+  return list.filter(
+    (item): item is CreatedAliasRecord =>
+      Boolean(item) &&
+      typeof (item as CreatedAliasRecord).address === 'string' &&
+      typeof (item as CreatedAliasRecord).id === 'string',
+  )
 }
 
 async function pushRecent(record: CreatedAliasRecord) {
@@ -80,7 +108,11 @@ function renderRecent(items: CreatedAliasRecord[]) {
 
     const meta = document.createElement('div')
     meta.className = 'recent-meta'
-    meta.textContent = `${item.kind === 'temporary' ? '24h temp' : 'alias'}${item.note ? ` · ${item.note}` : ''}`
+    const expired =
+      item.kind === 'temporary' &&
+      item.expiresAt != null &&
+      Date.parse(item.expiresAt) <= Date.now()
+    meta.textContent = `${item.kind === 'temporary' ? '24h temp' : 'alias'}${expired ? ' · expired' : ''}${item.note ? ` · ${item.note}` : ''}`
 
     info.append(addr, meta)
 
@@ -88,6 +120,7 @@ function renderRecent(items: CreatedAliasRecord[]) {
     copyBtn.type = 'button'
     copyBtn.className = 'copy-mini'
     copyBtn.textContent = 'Copy'
+    copyBtn.setAttribute('aria-label', `Copy ${item.address}`)
     copyBtn.addEventListener('click', () => {
       void copyAddress(item.address)
     })
@@ -116,14 +149,26 @@ async function getActiveTabHostname(): Promise<string | undefined> {
 }
 
 async function handleCreate(kind: 'permanent' | 'temporary') {
+  // Disable synchronously so a double-click cannot create two aliases.
+  btnCreateAlias.disabled = true
+  btnCreateTemp.disabled = true
   const config = await getConfig()
   if (!config) {
+    btnCreateAlias.disabled = false
+    btnCreateTemp.disabled = false
     settingsPanel.open = true
     setStatus('error', 'Configure MailForge Base URL and API key first.')
     return
   }
-  btnCreateAlias.disabled = true
-  btnCreateTemp.disabled = true
+  if (!(await ensureHostPermission(config.baseUrl))) {
+    btnCreateAlias.disabled = false
+    btnCreateTemp.disabled = false
+    setStatus(
+      'error',
+      'Host access to your MailForge server was not granted, so the extension cannot reach it.',
+    )
+    return
+  }
   setStatus('', kind === 'temporary' ? 'Creating temp inbox…' : 'Creating alias…')
   try {
     const hostname = await getActiveTabHostname()
@@ -146,12 +191,29 @@ settingsForm.addEventListener('submit', async (event) => {
   try {
     const baseUrl = validateBaseUrl(baseUrlInput.value)
     const apiKey = validateApiKey(apiKeyInput.value)
+    baseUrlInput.value = baseUrl
     await chrome.storage.local.set({ [STORAGE_CONFIG_KEY]: { baseUrl, apiKey } })
+    const granted = await ensureHostPermission(baseUrl)
     settingsPanel.open = false
-    setStatus('ok', 'Connection settings saved locally.')
+    setStatus(
+      granted ? 'ok' : 'error',
+      granted
+        ? 'Connection settings saved locally.'
+        : 'Settings saved, but host access was not granted — creation will fail until it is.',
+    )
   } catch (err) {
     setStatus('error', err instanceof Error ? err.message : 'Invalid settings.')
   }
+})
+
+btnClearSettings.addEventListener('click', () => {
+  void (async () => {
+    await chrome.storage.local.remove(STORAGE_CONFIG_KEY)
+    baseUrlInput.value = ''
+    apiKeyInput.value = ''
+    settingsPanel.open = true
+    setStatus('ok', 'Saved connection settings and API key removed from this browser.')
+  })()
 })
 
 btnCreateAlias.addEventListener('click', () => {
@@ -163,14 +225,14 @@ btnCreateTemp.addEventListener('click', () => {
 })
 
 async function init() {
-  const config = await getConfig()
+  const config = await getConfig().catch(() => null)
   if (config) {
     baseUrlInput.value = config.baseUrl
     apiKeyInput.value = config.apiKey
   } else {
     settingsPanel.open = true
   }
-  renderRecent(await getRecent())
+  renderRecent(await getRecent().catch(() => []))
 }
 
 void init()

@@ -12,7 +12,9 @@ import {
     buildTombstoneRecord,
     evaluateInboundRecipient,
     isDisabledOutboundRoute,
+    isForbiddenCustomCleanupSql,
     LITE_MAX_RAW_EMAIL_BYTES,
+    readStreamBytesCapped,
     normalizeAddress,
 } from "./address_policy.ts";
 
@@ -200,4 +202,68 @@ test("evaluateInboundRecipient enforces 1.5 MB cap, normalization, tombstones, u
     if (ok.allowed) {
         assert.equal(ok.addressId, 7);
     }
+});
+
+test("isDisabledOutboundRoute also blocks per-address send settings", () => {
+    assert.equal(isDisabledOutboundRoute("/user_api/address/42/settings"), true);
+    assert.equal(isDisabledOutboundRoute("/user_api/address/42/settings/"), true);
+    assert.equal(isDisabledOutboundRoute("/user_api/settings"), false);
+    assert.equal(isDisabledOutboundRoute("/api/settings"), false);
+});
+
+test("evaluateInboundRecipient rejects reserved recipients even if a row exists", async () => {
+    for (const addr of ["postmaster@example.com", "abuse+tag@example.com", "google@example.com"]) {
+        const res = await evaluateInboundRecipient(addr, 1024, {
+            isTombstoned: async () => false,
+            findActiveAddressId: async () => 1,
+        });
+        assert.equal(res.allowed, false, addr);
+    }
+});
+
+test("readStreamBytesCapped stops at the cap and isForbiddenCustomCleanupSql guards tombstones", async () => {
+    const stream = new ReadableStream({
+        start(controller) {
+            controller.enqueue(new Uint8Array(10));
+            controller.enqueue(new Uint8Array(10));
+            controller.close();
+        },
+    });
+    assert.equal(await readStreamBytesCapped(stream, 15), null);
+    const okStream = new ReadableStream({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode("hello"));
+            controller.close();
+        },
+    });
+    assert.equal(new TextDecoder().decode(await readStreamBytesCapped(okStream, 15)), "hello");
+
+    for (const sql of [
+        "DELETE FROM address_tombstone",
+        "delete from address where id = 1",
+        'DELETE FROM "address_tombstone" WHERE 1=1',
+        "DELETE FROM main.address",
+        "DELETE FROM [address_tombstone]",
+    ]) {
+        assert.equal(isForbiddenCustomCleanupSql(sql), true, sql);
+    }
+    for (const sql of [
+        "DELETE FROM raw_mails WHERE created_at < datetime('now', '-7 day')",
+        "DELETE FROM sendbox WHERE address IN (SELECT name FROM address)",
+        "DELETE FROM address_sender WHERE id = 1",
+    ]) {
+        assert.equal(isForbiddenCustomCleanupSql(sql), false, sql);
+    }
+});
+
+test("isDisabledOutboundRoute normalizes encoded, duplicate-slash, and case variants", () => {
+    for (const path of [
+        "/api/%73end_mail",
+        "//api//send_mail",
+        "/API/SEND_MAIL",
+        "/user_api/address/42/%73ettings",
+    ]) {
+        assert.equal(isDisabledOutboundRoute(path), true, path);
+    }
+    assert.equal(isDisabledOutboundRoute("/api/mails"), false);
 });

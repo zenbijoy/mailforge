@@ -18,7 +18,7 @@ import {
     DEFAULT_NAME_REGEX, generateRandomSubdomain, getAddressCreationSubdomainMatchStatus, getNameRegex,
 } from './utils/address_creation';
 import { assertNotReservedLocalPart } from './utils/reserved_names';
-import { buildTombstoneInsertSql, normalizeAddress, type TombstoneReason } from './utils/address_policy';
+import { buildTombstoneInsertSql, CANONICAL_ADDRESS_EXPR, normalizeAddress, type NormalizedAddress, type TombstoneReason } from './utils/address_policy';
 
 const MAX_RANDOM_SUBDOMAIN_ATTEMPTS = 5;
 
@@ -119,12 +119,17 @@ export function updateUserAddressesUpdatedAt(
 }
 
 export const generateRandomPassword = (): string => {
+    // Address passwords are credentials: CSPRNG, never Math.random.
     const charset = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
     let password = "";
-    for (let i = 0; i < 8; i++) {
-        password += charset.charAt(Math.floor(Math.random() * charset.length));
+    for (const byte of bytes) {
+        // 252 = largest multiple of 36 below 256; reject above it to
+        // avoid modulo bias.
+        if (byte < 252) password += charset.charAt(byte % charset.length);
+        if (password.length >= 12) break;
     }
-    return password;
+    return password.padEnd(12, "0").slice(0, 12);
 }
 
 const generatePasswordForAddress = async (
@@ -151,41 +156,55 @@ const generatePasswordForAddress = async (
 
 const insertAddressRecord = async (
     c: Context<HonoCustomType>,
-    address: string,
+    normalized: NormalizedAddress,
     sourceMeta: string | undefined | null,
     expiresAt: string | number | null,
     msgs: ReturnType<typeof i18n.getMessagesbyContext>
 ): Promise<void> => {
+    const address = normalized.fullNormalized;
     const writeExpiry = isAddressExpiryEnabled(c) && expiresAt != null;
-    if (writeExpiry) {
-        const expiry = normalizeAddressExpiresAt(expiresAt, msgs);
+    const expiry = writeExpiry ? normalizeAddressExpiresAt(expiresAt, msgs) : null;
+    // Atomic claim: the tombstone/active checks and the INSERT are one
+    // statement, so a concurrent delete (tombstone) or create of a case/
+    // +tag variant cannot slip between a SELECT check and the INSERT and
+    // resurrect or duplicate a canonical address.
+    const guard = `WHERE NOT EXISTS (SELECT 1 FROM address_tombstone WHERE address_normalized = ?) `
+        + `AND NOT EXISTS (SELECT 1 FROM address WHERE ${CANONICAL_ADDRESS_EXPR} = ?)`;
+    const guardParams = [normalized.addressNormalized, normalized.addressNormalized];
+    const attempts: { sql: string; params: (string | null)[] }[] = writeExpiry
+        ? [
+            {
+                sql: `INSERT INTO address(name, source_meta, expires_at) SELECT ?, ?, ? ${guard}`,
+                params: [address, sourceMeta ?? null, expiry, ...guardParams],
+            },
+            {
+                sql: `INSERT INTO address(name, expires_at) SELECT ?, ? ${guard}`,
+                params: [address, expiry, ...guardParams],
+            },
+        ]
+        : [
+            {
+                sql: `INSERT INTO address(name, source_meta) SELECT ?, ? ${guard}`,
+                params: [address, sourceMeta ?? null, ...guardParams],
+            },
+            {
+                sql: `INSERT INTO address(name) SELECT ? ${guard}`,
+                params: [address, ...guardParams],
+            },
+        ];
+    for (let i = 0; i < attempts.length; i++) {
         try {
-            const { success } = await c.env.DB.prepare(
-                `INSERT INTO address(name, source_meta, expires_at) VALUES(?, ?, ?)`
-            ).bind(address, sourceMeta, expiry).run();
-            if (success) return;
+            const result = await c.env.DB.prepare(attempts[i].sql).bind(...attempts[i].params).run();
+            if ((result.meta?.changes ?? 0) === 1) return;
+            if (result.success) throw new Error(msgs.AddressAlreadyExistsMsg);
+            break;
         } catch (e) {
-            if (!(e as Error).message?.includes("source_meta")) throw e;
-            const { success } = await c.env.DB.prepare(
-                `INSERT INTO address(name, expires_at) VALUES(?, ?)`
-            ).bind(address, expiry).run();
-            if (success) return;
+            const message = (e as Error).message || "";
+            // Older DBs without source_meta: fall through to the variant
+            // without that column. Everything else is a real failure.
+            if (i === 0 && message.includes("source_meta")) continue;
+            throw e;
         }
-        console.error("[insertAddressRecord] insert returned success: false:", address.slice(0, 254));
-        throw new Error(msgs.FailedCreateAddressMsg);
-    }
-
-    try {
-        const { success } = await c.env.DB.prepare(
-            `INSERT INTO address(name, source_meta) VALUES(?, ?)`
-        ).bind(address, sourceMeta).run();
-        if (success) return;
-    } catch (e) {
-        if (!(e as Error).message?.includes("source_meta")) throw e;
-        const { success } = await c.env.DB.prepare(
-            `INSERT INTO address(name) VALUES(?)`
-        ).bind(address).run();
-        if (success) return;
     }
     console.error("[insertAddressRecord] insert returned success: false:", address.slice(0, 254));
     throw new Error(msgs.FailedCreateAddressMsg);
@@ -331,7 +350,7 @@ export const newAddress = async (
                 throw new Error(msgs.AddressAlreadyExistsMsg);
             }
 
-            await insertAddressRecord(c, address, sourceMeta, expiresAt, msgs);
+            await insertAddressRecord(c, normalized, sourceMeta, expiresAt, msgs);
             await updateAddressUpdatedAt(c, address);
 
             const address_id = await c.env.DB.prepare(
@@ -355,6 +374,10 @@ export const newAddress = async (
             }
         } catch (e) {
             const message = (e as Error).message;
+            if (message === msgs.AddressAlreadyExistsMsg
+                && enableRandomSubdomain && attempt < maxAttempts - 1) {
+                continue;
+            }
             if (message === msgs.InvalidExpiresAtMsg
                 || message === msgs.AddressExpiryDisabledMsg
                 || message === msgs.AddressAlreadyExistsMsg) {
