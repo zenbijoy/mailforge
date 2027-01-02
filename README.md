@@ -249,6 +249,5 @@ The `lite/` directory is a hardened fork of
 used under its **MIT License** — the upstream copyright notice is preserved in
 [`lite/LICENSE`](lite/LICENSE) and must stay with any redistribution of that
 fork. The Python SDK, CLI, and MCP packages declare MIT in their
-`pyproject.toml` metadata. No root `LICENSE` file has been added yet, so treat
-the rest of the repository as all-rights-reserved until the owner chooses and
-adds one.
+`pyproject.toml` metadata. The root `LICENSE` is MIT (Copyright Bijoy Saha); the owner may change it.
+

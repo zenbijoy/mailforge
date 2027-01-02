@@ -1,7 +1,7 @@
 # MailForge — Project State
 
-**Last updated:** 2026-12-28  
-**Overall status:** Local engineering complete across **Phases 0–10** (**55 OpenAPI paths**, **26 DB entities**, **`51 passed, 1 skipped`** Core pytest, **`15/15`** Dashboard Vitest, **`6/6`** MV3 extension tests). Live deployments, owner DNS/Cloudflare setup, live PostgreSQL 16 RLS CI run, backup restore drill, 7-day canary, and Stalwart TCP 25 server remain pending owner infrastructure actions.
+**Last updated:** 2027-01-02 (round-2 bug-fix integration on `improve/bug-hunt-2026-12-29`, PR #1)  
+**Overall status:** Local engineering complete across **Phases 0–10** (**59 OpenAPI paths**, **29 DB entities**, **`114 passed, 2 skipped`** Core pytest on SQLite — skips are live-PG tests, which passed **102/102** against embedded PostgreSQL 18.6 in round 2; CI PostgreSQL 16 run still pending — **`36/36`** Dashboard Vitest, **`11/11`** MV3 extension, edge `15/15`, lite worker `28/28`, lite frontend `227/227`). Round 1+2 fixed ~86 + ~50 further confirmed issues: system email (Brevo, env-gated), MFA at login, invite-only, RLS role model (ADR-013, migration 0003), real webhook/SSE/push/Telegram dispatch, DNS verification, encrypted attachment storage. Live deployments, owner DNS/Cloudflare setup, real Brevo key/sender, backup restore drill, 7-day canary, and Stalwart TCP 25 server remain pending owner infrastructure actions.
 
 ## Phase summary
 

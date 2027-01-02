@@ -76,3 +76,12 @@
 - [x] `docs/PHASE10_PRO_MAILBOX.md` (unmodified ARM64 Stalwart 1.x, JMAP/`stalwart-cli` only, MailForge-owned tenancy, MX/SPF/DKIM/DMARC/PTR/TLS, open-relay refusal exit test)
 - [x] `/api/v1/domains*` + DNS TXT/MX/SPF/DKIM/DMARC verifier + `StalwartJmapAdapter` (`/jmap` JSON-RPC only, zero `/api/*` or TOML; cross-tenant `404` tested)
 - [ ] Deploy Stalwart 1.x on TCP-25-capable host & pass external + open-relay refusal tests
+
+## Round 2 bug-fix integration (2027-01-02, branch improve/bug-hunt-2026-12-29, PR #1)
+- [x] System email (Brevo transport, env-gated, fail-closed) for verify/reset + resend endpoint
+- [x] MFA TOTP/recovery challenge at login; invite-only enforcement; DELETE /account password re-auth; real auth rate limiting
+- [x] RLS role model fix (ADR-013, migration 0003); live-PG verified on embedded PostgreSQL 18.6 (102/102); CI PG16 run still pending merge
+- [x] Real webhook outbox dispatch/retries/include_otp, SSE events, web-push + Telegram dispatch, DNS domain verification, encrypted attachment storage/download
+- [x] DB-backed kill switches + idempotency; dashboard MFA/invite/delete/SSE/attachment client flows; lite frontend verified 227/227
+- [x] Root MIT LICENSE added (owner may change); edge/lite/SDK/CLI/MCP fresh-sweep fixes
+- [ ] Owner: merge PR #1, domain + Cloudflare, server, real Brevo key + authenticated sender, VAPID/Telegram tokens, ALTER ROLE mailforge_login password + MF_DATABASE_URL, live exit tests

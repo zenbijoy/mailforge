@@ -182,7 +182,7 @@ export const sendAdminInternalMail = async (
             contentType: 'text/plain',
             data: text
         });
-        const messageId = Math.random().toString(36).substring(2, 15);
+        const messageId = crypto.randomUUID();
         const { success } = await storeRawMail(
             c.env, "admin@internal", toMail, messageId, msg.asRaw()
         );

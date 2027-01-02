@@ -66,7 +66,10 @@ export function validateBaseUrl(rawUrl: string): string {
 export function originPatternForBaseUrl(rawUrl: string): string {
   const base = validateBaseUrl(rawUrl)
   const parsed = new URL(base)
-  return `${parsed.protocol}//${parsed.host}/*`
+  // Chrome match patterns cannot contain a port: "http://localhost:8000/*"
+  // is invalid and permissions.request rejects it, so a local Core on
+  // :8000 could never be granted. Hostname-only patterns match any port.
+  return `${parsed.protocol}//${parsed.hostname}/*`
 }
 
 export function validateApiKey(rawKey: string): string {
@@ -134,7 +137,21 @@ export function parseProblemError(
 ): string {
   if (contentType.includes('application/problem+json') || contentType.includes('application/json')) {
     try {
-      const parsed = JSON.parse(bodyText) as { detail?: unknown; title?: string }
+      const parsed = JSON.parse(bodyText) as {
+        detail?: unknown
+        title?: string
+        errors?: unknown
+      }
+      // Core 422s: detail is generic, field specifics live in errors[].
+      if (Array.isArray(parsed.errors)) {
+        const first = parsed.errors[0] as { loc?: unknown; msg?: unknown } | undefined
+        if (first && typeof first.msg === 'string') {
+          const loc = Array.isArray(first.loc)
+            ? first.loc.filter((part) => part !== 'body').join('.')
+            : ''
+          return loc ? `${loc}: ${first.msg}` : first.msg
+        }
+      }
       if (typeof parsed.detail === 'string' && parsed.detail) return parsed.detail
       if (Array.isArray(parsed.detail)) {
         const first = parsed.detail[0] as { msg?: unknown } | undefined
@@ -160,6 +177,7 @@ async function postJson<T>(
   path: string,
   payload: unknown,
   fetchImpl: typeof fetch = fetch,
+  idempotencyKey?: string,
 ): Promise<T> {
   const baseUrl = validateBaseUrl(config.baseUrl)
   const apiKey = validateApiKey(config.apiKey)
@@ -171,7 +189,7 @@ async function postJson<T>(
         Authorization: `Bearer ${apiKey}`,
         Accept: 'application/json, application/problem+json',
         'Content-Type': 'application/json',
-        'Idempotency-Key': makeIdempotencyKey(),
+        'Idempotency-Key': idempotencyKey || makeIdempotencyKey(),
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15_000),
@@ -214,6 +232,7 @@ export async function createRandomAlias(options: {
   config: ExtensionConfig
   hostname?: string
   fetchImpl?: typeof fetch
+  idempotencyKey?: string
 }): Promise<CreatedAliasRecord> {
   const payload = buildCreateAliasPayload({ notes: options.hostname })
   const data = await postJson<ApiResponseAlias>(
@@ -221,6 +240,7 @@ export async function createRandomAlias(options: {
     '/api/v1/aliases',
     payload,
     options.fetchImpl,
+    options.idempotencyKey,
   )
   return {
     id: data.id,
@@ -237,6 +257,7 @@ export async function createTempInbox24h(options: {
   hostname?: string
   ttlSeconds?: number
   fetchImpl?: typeof fetch
+  idempotencyKey?: string
 }): Promise<CreatedAliasRecord> {
   const payload = buildCreateTempInboxPayload({
     ttlSeconds: options.ttlSeconds ?? DEFAULT_TEMP_TTL_SECONDS,
@@ -247,6 +268,7 @@ export async function createTempInbox24h(options: {
     '/api/v1/temporary-inboxes',
     payload,
     options.fetchImpl,
+    options.idempotencyKey,
   )
   return {
     id: data.id,
@@ -256,4 +278,24 @@ export async function createTempInbox24h(options: {
     createdAt: new Date().toISOString(),
     expiresAt: data.expires_at ?? null,
   }
+}
+
+/** Validate/sanitize the stored recent-alias list (storage is untrusted). */
+export function sanitizeRecentList(value: unknown): CreatedAliasRecord[] {
+  if (!Array.isArray(value)) return []
+  const out: CreatedAliasRecord[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const r = item as Record<string, unknown>
+    if (typeof r.id !== 'string' || typeof r.address !== 'string' || !r.address) continue
+    out.push({
+      id: r.id,
+      address: r.address,
+      kind: r.kind === 'temporary' ? 'temporary' : 'permanent',
+      note: typeof r.note === 'string' ? r.note.slice(0, 200) : undefined,
+      createdAt: typeof r.createdAt === 'string' ? r.createdAt : '',
+      expiresAt: typeof r.expiresAt === 'string' ? r.expiresAt : null,
+    })
+  }
+  return out
 }

@@ -151,3 +151,24 @@ def test_cli_quotes_path_segments(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert main(["wait-otp", "../../aliases"], transport=httpx.MockTransport(handler)) == 1
     assert seen[0].startswith("/api/v1/temporary-inboxes/..%2F..%2Faliases/wait")
+
+
+def test_wait_timeout_is_usage_error_and_config_validated(monkeypatch) -> None:
+    monkeypatch.setenv("MAILFORGE_API_KEY", "mf_live_test")
+    with pytest.raises(SystemExit) as exc:
+        main(["wait-otp", "in-1", "--timeout", "0"])
+    assert exc.value.code == 2
+    monkeypatch.setenv("MAILFORGE_BASE_URL", "https://user:pass@api.example.com")
+    assert main(["inbox", "list"]) == 2
+
+
+def test_error_detail_terminal_escapes_sanitized(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("MAILFORGE_API_KEY", "mf_live_test")
+    monkeypatch.delenv("MAILFORGE_BASE_URL", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"detail": "bad\x1b[31mred\x07"})
+
+    assert main(["inbox", "list"], transport=httpx.MockTransport(handler)) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\x07" not in err

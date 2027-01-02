@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { sha256Hex, signIngestRequest } from "./signer.ts";
-import { handleEmail, handleFetch, handleScheduled, HMAC_ALERT_KEY } from "./worker.ts";
+import { buildIngestUrl, handleEmail, handleFetch, handleScheduled, HMAC_ALERT_KEY } from "./worker.ts";
 
 // Shared cross-language test vector — MUST match mailforge/core/tests/test_phase3_ingest.py byte-for-byte.
 const VECTOR = {
@@ -34,6 +34,10 @@ function createFakeD1() {
                     if (sql.includes("SELECT COUNT(*) AS count FROM pending_inbound WHERE status = ?")) {
                         const status = params[0];
                         return { count: rows.filter((r) => r.status === status).length };
+                    }
+                    if (sql.includes("SELECT raw_eml FROM pending_inbound WHERE id = ?")) {
+                        const row = rows.find((r) => r.id === params[0]);
+                        return row ? { raw_eml: row.raw_eml } : null;
                     }
                     if (sql.includes("SELECT value FROM worker_alerts WHERE key = ?")) {
                         const val = alerts.get(params[0]);
@@ -222,9 +226,9 @@ test("handleEmail accepts 202 and 200 without buffering", async () => {
     }
 });
 
-test("handleEmail rejects 404/413/429/507 with clear SMTP reasons", async () => {
+test("handleEmail rejects 404/413 but buffers transient 429/507", async () => {
     const body = new TextEncoder().encode(VECTOR.bodyText);
-    for (const status of [404, 413, 429, 507]) {
+    for (const status of [404, 413]) {
         const db = createFakeD1();
         const msg = makeMessage(body);
         const res = await handleEmail(msg, makeEnv(db), {
@@ -235,6 +239,21 @@ test("handleEmail rejects 404/413/429/507 with clear SMTP reasons", async () => 
         assert.equal(res.status, status);
         assert.ok(msg.rejectedReason && msg.rejectedReason.length > 5);
         assert.equal(db.rows.length, 0);
+    }
+    // Rate-limit / quota are transient: permanent SMTP reject would lose
+    // mail that delivers once the limit window / quota frees up.
+    for (const status of [429, 507]) {
+        const db = createFakeD1();
+        const msg = makeMessage(body);
+        const res = await handleEmail(msg, makeEnv(db), {
+            nowSeconds: () => VECTOR.timestamp,
+            fetchImpl: async () => new Response("", { status }),
+        });
+        assert.equal(res.action, "buffered");
+        assert.equal(msg.rejectedReason, null);
+        assert.equal(db.rows.length, 1);
+        assert.equal(db.rows[0].status, "pending");
+        assert.equal(db.rows[0].next_retry_at, VECTOR.timestamp + 300);
     }
 });
 
@@ -448,4 +467,77 @@ test("oversized MAX_MESSAGE_BYTES config is clamped to the D1-safe ceiling", asy
     });
     assert.equal(res.action, "rejected");
     assert.equal(res.errorCode, "SIZE_CAP");
+});
+
+test("invalid or plaintext CORE_INGEST_URL buffers as config error, never fetches", async () => {
+    const body = new TextEncoder().encode(VECTOR.bodyText);
+    for (const url of ["http://core.example.com", "https://user:pass@core.example.com",
+        "https://core.example.com/?x=1", "not a url", ""]) {
+        const db = createFakeD1();
+        const res = await handleEmail(makeMessage(body), makeEnv(db, { CORE_INGEST_URL: url }), {
+            nowSeconds: () => 1000,
+            fetchImpl: async () => { throw new Error("must not fetch invalid config"); },
+        });
+        assert.equal(res.action, "buffered", url);
+        assert.equal(res.errorCode, "CONFIG_INVALID_URL", url);
+        assert.equal(db.rows[0].status, "auth_error");
+    }
+    assert.equal(buildIngestUrl("https://core.example.com/prefix/"),
+        "https://core.example.com/prefix/internal/v1/ingest");
+    assert.equal(buildIngestUrl("http://127.0.0.1:8000"),
+        "http://127.0.0.1:8000/internal/v1/ingest");
+});
+
+test("buffer write failure throws (sender temp-fails) instead of silent loss", async () => {
+    const body = new TextEncoder().encode(VECTOR.bodyText);
+    const db = createFakeD1();
+    const realPrepare = db.prepare.bind(db);
+    db.prepare = (sql) => sql.includes("INSERT INTO pending_inbound")
+        ? { bind: () => ({ run: async () => ({ success: false, meta: { changes: 0 } }) }) }
+        : realPrepare(sql);
+    await assert.rejects(
+        handleEmail(makeMessage(body), makeEnv(db), {
+            nowSeconds: () => 1000,
+            fetchImpl: async () => new Response("", { status: 503 }),
+        }),
+        /buffer write failed/,
+    );
+});
+
+test("alert write failure does not block buffering", async () => {
+    const body = new TextEncoder().encode(VECTOR.bodyText);
+    const db = createFakeD1();
+    const realPrepare = db.prepare.bind(db);
+    db.prepare = (sql) => sql.includes("INSERT INTO worker_alerts")
+        ? { bind: () => ({ run: async () => { throw new Error("alerts table missing"); } }) }
+        : realPrepare(sql);
+    const res = await handleEmail(makeMessage(body), makeEnv(db), {
+        nowSeconds: () => 1000,
+        fetchImpl: async () => new Response("", { status: 401 }),
+    });
+    assert.equal(res.action, "buffered");
+    assert.equal(db.rows[0].status, "auth_error");
+});
+
+test("sweeper signs each row with a fresh timestamp", async () => {
+    const db = createFakeD1();
+    const env = makeEnv(db);
+    for (const text of ["Subject: A\r\n\r\n1\r\n", "Subject: B\r\n\r\n2\r\n"]) {
+        await handleEmail(makeMessage(new TextEncoder().encode(text)), env, {
+            nowSeconds: () => 1000,
+            fetchImpl: async () => new Response("", { status: 503 }),
+        });
+    }
+    let clock = 2000;
+    const stamps = [];
+    const sweep = await handleScheduled(env, {
+        nowSeconds: () => (clock += 200),
+        fetchImpl: async (url, init) => {
+            stamps.push(Number(init.headers["X-MF-Timestamp"]));
+            return new Response("", { status: 202 });
+        },
+    });
+    assert.equal(sweep.delivered, 2);
+    assert.equal(stamps.length, 2);
+    assert.ok(stamps[1] > stamps[0], `timestamps must advance per row: ${stamps}`);
 });

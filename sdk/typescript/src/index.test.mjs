@@ -182,3 +182,35 @@ test("additional endpoint parity uses Core paths", async () => {
     assert.ok(calls.includes("DELETE /api/v1/api-keys/k1"));
     assert.ok(calls.includes("GET /api/v1/api-keys"));
 });
+
+test("config validation, redirect manual, timeout signal, domains, attachment", async () => {
+    for (const baseUrl of ["ftp://x.example", "https://u:p@x.example", "https://x.example/?q=1"]) {
+        assert.throws(() => new MailForgeClient({ baseUrl, apiKey: "k" }));
+    }
+    assert.throws(() => new MailForgeClient({ baseUrl: "https://x.example", apiKey: "a b" }));
+    const seen = [];
+    const client = new MailForgeClient({
+        baseUrl: "https://api.example.com",
+        apiKey: "mf_live_test",
+        timeoutMs: 5000,
+        fetchImpl: async (url, init) => {
+            seen.push({ url, redirect: init.redirect, hasSignal: Boolean(init.signal) });
+            if (url.endsWith("/api/v1/domains") && init.method === "POST") {
+                return new Response(JSON.stringify({ id: "d-1", domain: "shop.example" }), { status: 201 });
+            }
+            if (url.includes("/attachments/")) {
+                assert.ok(url.includes("..%2F..%2Faliases"));
+                return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200 });
+            }
+            if (url.endsWith("/api/v1/usage")) {
+                return new Response("<html>proxy</html>", { status: 200 });
+            }
+            return new Response(JSON.stringify({ items: [] }), { status: 200 });
+        },
+    });
+    assert.equal((await client.createDomain("shop.example")).id, "d-1");
+    assert.deepEqual([...await client.downloadAttachment("m-1", "../../aliases")], [137, 80, 78, 71]);
+    await assert.rejects(client.getUsage(), MailForgeAPIError);
+    assert.ok(seen.every((c) => c.redirect === "manual" && c.hasSignal));
+    await assert.rejects(client.waitForOtp("in-1", NaN));
+});

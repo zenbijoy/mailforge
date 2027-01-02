@@ -114,13 +114,16 @@ export const isDisabledOutboundRoute = (rawPath: string): boolean => {
         || path === "/user_api/sendbox" || path.startsWith("/user_api/sendbox/")
         || path === "/admin/send_mail" || path.startsWith("/admin/send_mail/") || path.startsWith("/admin/send_mail_")
         || path === "/admin/sendbox" || path.startsWith("/admin/sendbox/")
+        // Send-allowlist configuration is outbound surface even though no
+        // send route remains registered behind it.
+        || path === "/admin/address_sender" || path.startsWith("/admin/address_sender/")
     ) {
         return true;
     }
     // Includes the per-address send settings route (LITE_HARDENING_SPEC
     // L2-01): it exposes send_balance/send_access_status and was still
     // registered while every other outbound route was disabled.
-    if (/^\/user_api\/address\/[^/]+\/(?:send_mail|request_send_mail_access|settings)(?:\/.*)?$/.test(path)) {
+    if (/^\/user_api\/address\/[^/]+\/(?:send_mail|sendbox|auto_reply|request_send_mail_access|settings)(?:\/.*)?$/.test(path)) {
         return true;
     }
     return false;
@@ -268,4 +271,49 @@ export const isForbiddenCustomCleanupSql = (sql: string): boolean => {
     const table = (match[5] || match[6] || match[7] || match[8]
         || match[1] || match[2] || match[3] || match[4] || "").toLowerCase();
     return table === "address" || table === "address_tombstone";
+};
+
+/**
+ * Cleanup day counts come from admin settings JSON. NaN slips past
+ * `< 0` / `> 1000` comparisons, floats interpolate into SQL datetime
+ * modifiers, and 0 means "delete everything older than now" — none of
+ * those are a sane retention setting.
+ */
+export const isValidCleanupDays = (value: unknown): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 1000;
+
+/**
+ * transferAddress history semantics (owner decision pending): inbox
+ * history is keyed by address name, so by default it transfers with the
+ * name (pre-existing behaviour). Operators may set
+ * TRANSFER_ADDRESS_KEEP_HISTORY=false to wipe raw_mails/sendbox/
+ * auto_reply_mails for the name inside the same atomic transfer batch.
+ * Anything unset/unrecognised keeps the current behaviour.
+ */
+export const shouldKeepTransferHistory = (value: unknown): boolean => {
+    if (value === false) return false;
+    if (typeof value === "string") {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === "false" || normalized === "0" || normalized === "no") return false;
+    }
+    return true;
+};
+
+/**
+ * CSPRNG string from a charset with rejection sampling (no modulo bias,
+ * no predictable zero-padding when too many bytes are rejected — the
+ * old padEnd(length, "0") fallback silently weakened passwords/names).
+ */
+export const randomStringFromCharset = (charset: string, length: number): string => {
+    if (!charset || length <= 0) return "";
+    const limit = Math.floor(256 / charset.length) * charset.length;
+    let out = "";
+    while (out.length < length) {
+        const bytes = crypto.getRandomValues(new Uint8Array((length - out.length) * 2));
+        for (const byte of bytes) {
+            if (byte < limit) out += charset.charAt(byte % charset.length);
+            if (out.length >= length) break;
+        }
+    }
+    return out;
 };

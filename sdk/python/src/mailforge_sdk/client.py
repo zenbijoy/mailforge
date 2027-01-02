@@ -6,9 +6,11 @@ import base64
 import binascii
 import hashlib
 import hmac
+import math
+import re
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -75,7 +77,10 @@ def verify_webhook_signature(
     if max_skew_seconds < 0:
         return False
     ts_str = webhook_timestamp.strip()
-    if not ts_str.isdigit():
+    # ASCII digits only, bounded length: str.isdigit() accepts unicode
+    # digits (and int() raises on some), and unbounded digit strings hit
+    # Python's int-conversion limit — a verifier must fail closed.
+    if not re.fullmatch(r"[0-9]{1,12}", ts_str):
         return False
     current_ts = int(time.time()) if now_ts is None else int(now_ts)
     if abs(current_ts - int(ts_str)) > max_skew_seconds:
@@ -120,13 +125,19 @@ def _raise_for_status(response: httpx.Response) -> None:
     )
 
 
+def _validate_header_value(value: str, name: str) -> str:
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{name} must not contain whitespace or control characters")
+    return value
+
+
 def _headers(api_key: str, idempotency_key: str | None = None) -> dict[str, str]:
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
     }
     if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
+        headers["Idempotency-Key"] = _validate_header_value(idempotency_key, "idempotency_key")
     return headers
 
 
@@ -140,7 +151,36 @@ def _validate_config(base_url: str, api_key: str) -> str:
         raise ValueError("base_url is required")
     if not api_key or not api_key.strip():
         raise ValueError("api_key is required")
-    return base_url.strip().rstrip("/")
+    _validate_header_value(api_key.strip(), "api_key")
+    cleaned = base_url.strip().rstrip("/")
+    parts = urlsplit(cleaned)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("base_url must be an http(s) URL with a host")
+    if parts.username or parts.password:
+        raise ValueError("base_url must not contain credentials")
+    if parts.query or parts.fragment:
+        raise ValueError("base_url must not contain a query string or fragment")
+    return cleaned
+
+
+def _validate_timeout(timeout: float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError("timeout must be a positive number of seconds")
+    return float(timeout)
+
+
+def _parse_json_response(resp: httpx.Response) -> Any:
+    if resp.status_code == 204 or not resp.content:
+        return None
+    try:
+        return resp.json()
+    except ValueError:
+        raise MailForgeAPIError(resp.status_code, "API returned a non-JSON response") from None
 
 
 def _items(data: Any) -> list[Any]:
@@ -167,11 +207,13 @@ class MailForgeClient:
     ) -> None:
         self.base_url = _validate_config(base_url, api_key)
         self._api_key = api_key.strip()
-        self._timeout = timeout
+        self._timeout = _validate_timeout(timeout)
         self._client = httpx.Client(
             base_url=self.base_url,
-            timeout=timeout,
+            timeout=self._timeout,
             transport=transport,
+            # Never route the API key through HTTP(S)_PROXY from the env.
+            trust_env=False,
         )
 
     def close(self) -> None:
@@ -202,9 +244,7 @@ class MailForgeClient:
             timeout=self._timeout if timeout is None else timeout,
         )
         _raise_for_status(resp)
-        if resp.status_code == 204 or not resp.content:
-            return None
-        return resp.json()
+        return _parse_json_response(resp)
 
     # Aliases
     def create_alias(
@@ -311,7 +351,7 @@ class MailForgeClient:
         return [MessageSummary.from_dict(item) for item in _items(data)]
 
     def wait_for_otp(self, inbox_id: str, *, timeout: int = 30) -> OtpResult:
-        capped = max(1, min(int(timeout), 60))
+        capped = max(1, min(int(_validate_timeout(timeout)), 60))
         data = self._request(
             "GET",
             f"/api/v1/temporary-inboxes/{_seg(inbox_id)}/wait",
@@ -461,6 +501,33 @@ class MailForgeClient:
     def delete_api_key(self, key_id: str) -> None:
         self._request("DELETE", f"/api/v1/api-keys/{_seg(key_id)}")
 
+    # Custom domains (aliases:read / aliases:write scopes)
+    def create_domain(self, domain: str) -> dict[str, Any]:
+        """Register a custom domain; response carries DNS verification records."""
+        return self._request("POST", "/api/v1/domains", json_body={"domain": domain})
+
+    def list_domains(self) -> list[dict[str, Any]]:
+        data = self._request("GET", "/api/v1/domains")
+        return [item for item in _items(data) if isinstance(item, dict)]
+
+    def verify_domain(self, domain_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/domains/{_seg(domain_id)}/verify")
+
+    def delete_domain(self, domain_id: str) -> None:
+        self._request("DELETE", f"/api/v1/domains/{_seg(domain_id)}")
+
+    def download_attachment(self, message_id: str, attachment_id: str) -> bytes:
+        """Download attachment bytes (messages:read). Raises MailForgeAPIError
+        with status 501 while Core retains attachment metadata only."""
+        resp = self._client.request(
+            "GET",
+            f"/api/v1/messages/{_seg(message_id)}/attachments/{_seg(attachment_id)}",
+            headers=_headers(self._api_key),
+            timeout=self._timeout,
+        )
+        _raise_for_status(resp)
+        return resp.content
+
     # Usage
     def get_usage(self) -> UsageSummary:
         return UsageSummary.from_dict(self._request("GET", "/api/v1/usage"))
@@ -479,11 +546,13 @@ class AsyncMailForgeClient:
     ) -> None:
         self.base_url = _validate_config(base_url, api_key)
         self._api_key = api_key.strip()
-        self._timeout = timeout
+        self._timeout = _validate_timeout(timeout)
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
-            timeout=timeout,
+            timeout=self._timeout,
             transport=transport,
+            # Never route the API key through HTTP(S)_PROXY from the env.
+            trust_env=False,
         )
 
     async def aclose(self) -> None:
@@ -514,9 +583,7 @@ class AsyncMailForgeClient:
             timeout=self._timeout if timeout is None else timeout,
         )
         _raise_for_status(resp)
-        if resp.status_code == 204 or not resp.content:
-            return None
-        return resp.json()
+        return _parse_json_response(resp)
 
     async def create_alias(
         self,
@@ -622,7 +689,7 @@ class AsyncMailForgeClient:
         return [MessageSummary.from_dict(item) for item in _items(data)]
 
     async def wait_for_otp(self, inbox_id: str, *, timeout: int = 30) -> OtpResult:
-        capped = max(1, min(int(timeout), 60))
+        capped = max(1, min(int(_validate_timeout(timeout)), 60))
         data = await self._request(
             "GET",
             f"/api/v1/temporary-inboxes/{_seg(inbox_id)}/wait",
@@ -768,6 +835,31 @@ class AsyncMailForgeClient:
 
     async def delete_api_key(self, key_id: str) -> None:
         await self._request("DELETE", f"/api/v1/api-keys/{_seg(key_id)}")
+
+    async def create_domain(self, domain: str) -> dict[str, Any]:
+        """Register a custom domain; response carries DNS verification records."""
+        return await self._request("POST", "/api/v1/domains", json_body={"domain": domain})
+
+    async def list_domains(self) -> list[dict[str, Any]]:
+        data = await self._request("GET", "/api/v1/domains")
+        return [item for item in _items(data) if isinstance(item, dict)]
+
+    async def verify_domain(self, domain_id: str) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/domains/{_seg(domain_id)}/verify")
+
+    async def delete_domain(self, domain_id: str) -> None:
+        await self._request("DELETE", f"/api/v1/domains/{_seg(domain_id)}")
+
+    async def download_attachment(self, message_id: str, attachment_id: str) -> bytes:
+        """Download attachment bytes (messages:read); 501 while Core is metadata-only."""
+        resp = await self._client.request(
+            "GET",
+            f"/api/v1/messages/{_seg(message_id)}/attachments/{_seg(attachment_id)}",
+            headers=_headers(self._api_key),
+            timeout=self._timeout,
+        )
+        _raise_for_status(resp)
+        return resp.content
 
     async def get_usage(self) -> UsageSummary:
         return UsageSummary.from_dict(await self._request("GET", "/api/v1/usage"))

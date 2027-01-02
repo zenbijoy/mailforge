@@ -123,6 +123,13 @@ export default {
     saveCleanup: async (c: Context<HonoCustomType>) => {
         const msgs = i18n.getMessagesbyContext(c);
         const cleanupSetting = await c.req.json<CleanupSettings>();
+        if (!cleanupSetting || typeof cleanupSetting !== 'object' || Array.isArray(cleanupSetting)) {
+            return c.text(msgs.InvalidCleanupConfigMsg, 400);
+        }
+        if (cleanupSetting.customSqlCleanupList !== undefined
+            && !Array.isArray(cleanupSetting.customSqlCleanupList)) {
+            return c.text(msgs.InvalidCleanupConfigMsg, 400);
+        }
 
         // Validate custom SQL cleanup list
         if (cleanupSetting.customSqlCleanupList && cleanupSetting.customSqlCleanupList.length > 0) {

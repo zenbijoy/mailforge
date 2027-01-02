@@ -31,6 +31,7 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
   const [createdKey, setCreatedKey] = useState<CreatedApiKeyResponse | null>(null)
   const [copied, setCopied] = useState(false)
   const [loadError, setLoadError] = useState(false)
+  const [creating, setCreating] = useState(false)
   const closeCreatedRef = useRef<HTMLButtonElement>(null)
 
   const load = async () => {
@@ -65,7 +66,8 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault()
-    if (!name.trim() || scopes.length === 0) return
+    if (!name.trim() || scopes.length === 0 || creating) return
+    setCreating(true)
     try {
       const created = await mailforgeApi.createApiKey({
         name: name.trim(),
@@ -78,6 +80,8 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
       await load()
     } catch (err) {
       onToast('error', 'Failed to create API key', err instanceof Error ? err.message : undefined)
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -155,7 +159,7 @@ export function ApiKeysPage({ t, onToast }: ApiKeysPageProps) {
           </div>
         </div>
 
-        <button type="submit" disabled={scopes.length === 0} className="mf-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-60">
+        <button type="submit" disabled={scopes.length === 0 || creating} className="mf-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-60">
           <Plus className="h-4 w-4" /> {t('apiKeyCreateBtn')}
         </button>
       </form>

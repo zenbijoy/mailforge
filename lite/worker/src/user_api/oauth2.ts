@@ -16,7 +16,15 @@ export default {
         if (!setting) {
             return c.text(msgs.Oauth2ClientIDNotFoundMsg, 400);
         }
-        const url = `${setting.authorizationURL}?client_id=${setting.clientID}&response_type=code&redirect_uri=${setting.redirectURL}&scope=${setting.scope}&state=${state}`
+        const authParams = new URLSearchParams({
+            client_id: setting.clientID,
+            response_type: 'code',
+            redirect_uri: setting.redirectURL,
+            scope: setting.scope,
+            state: state || '',
+        });
+        const separator = setting.authorizationURL.includes('?') ? '&' : '?';
+        const url = `${setting.authorizationURL}${separator}${authParams.toString()}`
         return c.json({ url });
     },
     oauth2Login: async (c: Context<HonoCustomType>) => {
@@ -47,23 +55,30 @@ export default {
                     ? 'application/json'
                     : 'application/x-www-form-urlencoded',
                 "Accept": "application/json"
-            }
+            },
+            redirect: 'manual',
+            signal: AbortSignal.timeout(15_000),
         })
         if (!res.ok) {
-            console.error(`Failed to get access token: ${res.status} ${res.statusText} ${await res.text()}`)
+            await res.body?.cancel().catch(() => undefined);
+            console.error(`Failed to get access token: ${res.status}`)
             return c.text(msgs.Oauth2FailedGetAccessTokenMsg, 400);
         }
         const resJson = await res.json();
         const { access_token, token_type } = resJson as { access_token: string, token_type?: string };
         const userRes = await fetch(setting.userInfoURL, {
             headers: {
-                "Authorization": `${token_type || 'Bearer'} ${access_token}`,
+                // token_type is provider-controlled; never let it inject header content.
+                "Authorization": `${/^[A-Za-z][A-Za-z0-9_-]*$/.test(token_type || '') ? token_type : 'Bearer'} ${access_token}`,
                 "Accept": "application/json",
                 "User-Agent": "Cloudflare Workers"
-            }
+            },
+            redirect: 'manual',
+            signal: AbortSignal.timeout(15_000),
         })
         if (!userRes.ok) {
-            console.error(`Failed to get user info: ${userRes.status} ${userRes.statusText} ${await userRes.text()}`)
+            await userRes.body?.cancel().catch(() => undefined);
+            console.error(`Failed to get user info: ${userRes.status}`)
             return c.text(msgs.Oauth2FailedGetUserInfoMsg, 400);
         }
         const userInfo = await userRes.json<any>()

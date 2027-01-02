@@ -147,6 +147,19 @@ export interface MailForgeClientOptions {
     baseUrl: string;
     apiKey: string;
     fetchImpl?: typeof fetch;
+    /** Per-request timeout in ms (default 30_000). waitForOtp extends it. */
+    timeoutMs?: number;
+}
+
+export interface CustomDomain {
+    id: string;
+    domain: string;
+    kind?: string;
+    status?: string;
+    verification_txt?: string | null;
+    verified_at?: string | null;
+    dns_records?: Array<Record<string, unknown>>;
+    [key: string]: unknown;
 }
 
 const seg = (value: string): string => encodeURIComponent(String(value));
@@ -155,6 +168,7 @@ export class MailForgeClient {
     readonly baseUrl: string;
     private readonly apiKey: string;
     private readonly fetchImpl: typeof fetch;
+    private readonly timeoutMs: number;
 
     constructor(opts: MailForgeClientOptions) {
         if (!opts.baseUrl?.trim()) {
@@ -163,9 +177,33 @@ export class MailForgeClient {
         if (!opts.apiKey?.trim()) {
             throw new Error("apiKey is required");
         }
-        this.baseUrl = opts.baseUrl.trim().replace(/\/+$/, "");
+        const cleaned = opts.baseUrl.trim().replace(/\/+$/, "");
+        let parsed: URL;
+        try {
+            parsed = new URL(cleaned);
+        } catch {
+            throw new Error("baseUrl must be an http(s) URL with a host");
+        }
+        if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname) {
+            throw new Error("baseUrl must be an http(s) URL with a host");
+        }
+        if (parsed.username || parsed.password) {
+            throw new Error("baseUrl must not contain credentials");
+        }
+        if (parsed.search || parsed.hash) {
+            throw new Error("baseUrl must not contain a query string or fragment");
+        }
+        if (/[\s\u0000-\u001f\u007f]/.test(opts.apiKey.trim())) {
+            throw new Error("apiKey must not contain whitespace or control characters");
+        }
+        const timeoutMs = opts.timeoutMs ?? 30_000;
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+            throw new Error("timeoutMs must be a positive number");
+        }
+        this.baseUrl = cleaned;
         this.apiKey = opts.apiKey.trim();
         this.fetchImpl = opts.fetchImpl ?? fetch;
+        this.timeoutMs = timeoutMs;
     }
 
     private async request<T>(
@@ -175,6 +213,8 @@ export class MailForgeClient {
             params?: Record<string, string | number | boolean | undefined>;
             body?: Record<string, unknown>;
             idempotencyKey?: string;
+            timeoutMs?: number;
+            rawBytes?: boolean;
         },
     ): Promise<T> {
         const url = new URL(`${this.baseUrl}${path}`);
@@ -193,13 +233,38 @@ export class MailForgeClient {
             headers["Content-Type"] = "application/json";
         }
         if (opts?.idempotencyKey) {
+            if (/[\s\u0000-\u001f\u007f]/.test(opts.idempotencyKey)) {
+                throw new Error("idempotencyKey must not contain whitespace or control characters");
+            }
             headers["Idempotency-Key"] = opts.idempotencyKey;
         }
-        const res = await this.fetchImpl(url.toString(), {
-            method,
-            headers,
-            body: opts?.body ? JSON.stringify(opts.body) : undefined,
-        });
+        // Every request is time-bounded (a hung server must not hang the
+        // caller forever) and redirects are never followed (a 302 would
+        // turn POSTs into GETs and could bounce the API key elsewhere).
+        const controller = new AbortController();
+        const timer = setTimeout(
+            () => controller.abort(),
+            opts?.timeoutMs ?? this.timeoutMs,
+        );
+        let res: Response;
+        try {
+            res = await this.fetchImpl(url.toString(), {
+                method,
+                headers,
+                body: opts?.body ? JSON.stringify(opts.body) : undefined,
+                redirect: "manual",
+                signal: controller.signal,
+            });
+        } finally {
+            clearTimeout(timer);
+        }
+        if (opts?.rawBytes) {
+            if (!res.ok) {
+                const text = await res.text().catch(() => "");
+                throw new MailForgeAPIError(res.status, text.slice(0, 300) || `HTTP ${res.status}`);
+            }
+            return new Uint8Array(await res.arrayBuffer()) as T;
+        }
         // Read the body once as text: calling res.json() first consumes it,
         // so a non-JSON error body could never be recovered via res.text().
         const text = await res.text();
@@ -224,12 +289,17 @@ export class MailForgeClient {
         if (res.status === 204 || !text) {
             return undefined as T;
         }
-        return JSON.parse(text) as T;
+        try {
+            return JSON.parse(text) as T;
+        } catch {
+            throw new MailForgeAPIError(res.status, "API returned a non-JSON response");
+        }
     }
 
     private async list<T>(path: string): Promise<T[]> {
         const data = await this.request<{ items?: T[] } | T[]>("GET", path);
-        return Array.isArray(data) ? data : (data.items ?? []);
+        if (Array.isArray(data)) return data;
+        return Array.isArray(data?.items) ? data.items : [];
     }
 
     async createAlias(
@@ -246,7 +316,7 @@ export class MailForgeClient {
         const data = await this.request<{ items?: Alias[] } | Alias[]>("GET", "/api/v1/aliases", {
             params: { limit },
         });
-        return Array.isArray(data) ? data : (data.items ?? []);
+        return Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
     }
 
     async getAlias(aliasId: string): Promise<Alias> {
@@ -326,11 +396,18 @@ export class MailForgeClient {
     }
 
     async waitForOtp(inboxId: string, timeout = 30): Promise<OtpResult> {
+        if (!Number.isFinite(timeout) || timeout <= 0) {
+            throw new Error("timeout must be a positive number of seconds");
+        }
         const capped = Math.max(1, Math.min(Math.trunc(timeout), 60));
         return await this.request<OtpResult>(
             "GET",
             `/api/v1/temporary-inboxes/${seg(inboxId)}/wait`,
-            { params: { for: "otp", timeout: capped } },
+            {
+                params: { for: "otp", timeout: capped },
+                // Server may hold the request for the full wait.
+                timeoutMs: Math.max(this.timeoutMs, (capped + 10) * 1000),
+            },
         );
     }
 
@@ -388,7 +465,7 @@ export class MailForgeClient {
             "/api/v1/otps",
             { params: { status: opts?.status, limit: opts?.limit } },
         );
-        return Array.isArray(data) ? data : (data.items ?? []);
+        return Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
     }
 
     async createWebhook(input: {
@@ -459,6 +536,36 @@ export class MailForgeClient {
 
     async deleteApiKey(keyId: string): Promise<void> {
         await this.request("DELETE", `/api/v1/api-keys/${seg(keyId)}`);
+    }
+
+    async createDomain(domain: string): Promise<CustomDomain> {
+        return await this.request<CustomDomain>("POST", "/api/v1/domains", {
+            body: { domain },
+        });
+    }
+
+    async listDomains(): Promise<CustomDomain[]> {
+        return await this.list<CustomDomain>("/api/v1/domains");
+    }
+
+    async verifyDomain(domainId: string): Promise<CustomDomain> {
+        return await this.request<CustomDomain>(
+            "POST",
+            `/api/v1/domains/${seg(domainId)}/verify`,
+        );
+    }
+
+    async deleteDomain(domainId: string): Promise<void> {
+        await this.request("DELETE", `/api/v1/domains/${seg(domainId)}`);
+    }
+
+    /** Attachment bytes (messages:read); rejects 501 while Core is metadata-only. */
+    async downloadAttachment(messageId: string, attachmentId: string): Promise<Uint8Array> {
+        return await this.request<Uint8Array>(
+            "GET",
+            `/api/v1/messages/${seg(messageId)}/attachments/${seg(attachmentId)}`,
+            { rawBytes: true },
+        );
     }
 
     async getUsage(): Promise<UsageSummary> {

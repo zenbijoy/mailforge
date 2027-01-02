@@ -183,6 +183,17 @@ const en = {
   copy: 'Copy',
   textView: 'Plain text',
   htmlView: 'Formatted',
+  authMfaTitle: 'Two-factor verification',
+  authMfaHint: 'Enter the 6-digit code from your authenticator app, or a recovery code.',
+  authMfaCode: 'Verification code',
+  authMfaBtn: 'Verify and sign in',
+  authInviteHint: 'If you received an invite code, enter it here.',
+  deletePasswordLabel: 'Confirm with your account password',
+  deletePasswordHint: 'Your password is verified by the server before anything is deleted.',
+  attachmentUnavailable: 'Attachment content is not available on this server yet.',
+  download: 'Download',
+  partialLoadWarning: 'Some data could not be loaded and may be incomplete.',
+  featureUnavailable: 'This feature is not available on this server yet.',
 } as const
 
 export type I18nKey = keyof typeof en
@@ -370,6 +381,17 @@ const bn: Record<I18nKey, string> = {
   copy: 'কপি',
   textView: 'সাধারণ টেক্সট',
   htmlView: 'ফরম্যাট করা',
+  authMfaTitle: 'দ্বি-স্তর যাচাইকরণ',
+  authMfaHint: 'আপনার অথেনটিকেটর অ্যাপের ৬-সংখ্যার কোড, অথবা একটি রিকভারি কোড দিন।',
+  authMfaCode: 'যাচাইকরণ কোড',
+  authMfaBtn: 'যাচাই করে সাইন ইন করুন',
+  authInviteHint: 'আপনি ইনভাইট কোড পেয়ে থাকলে এখানে দিন।',
+  deletePasswordLabel: 'আপনার অ্যাকাউন্টের পাসওয়ার্ড দিয়ে নিশ্চিত করুন',
+  deletePasswordHint: 'কিছু মুছার আগে সার্ভার আপনার পাসওয়ার্ড যাচাই করবে।',
+  attachmentUnavailable: 'এই সার্ভারে সংযুক্তির বিষয়বস্তু এখনো পাওয়া যাচ্ছে না।',
+  download: 'ডাউনলোড',
+  partialLoadWarning: 'কিছু তথ্য লোড করা যায়নি, তাই তালিকা অসম্পূর্ণ হতে পারে।',
+  featureUnavailable: 'এই সার্ভারে এই সুবিধাটি এখনো চালু হয়নি।',
 }
 
 export const dictionaries: Record<Locale, Record<I18nKey, string>> = { en, bn }

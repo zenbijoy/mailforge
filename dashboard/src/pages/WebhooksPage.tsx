@@ -12,7 +12,9 @@ interface WebhooksPageProps {
   onToast: (tone: 'success' | 'error' | 'info', title: string, detail?: string) => void
 }
 
-const EVENTS = ['message.received', 'otp.detected', 'alias.burned', 'quota.warning']
+// Core VALID_WEBHOOK_EVENTS: only these two are accepted; offering others
+// guaranteed a 400 on create.
+const EVENTS = ['message.received', 'otp.detected']
 
 export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
   const [hooks, setHooks] = useState<WebhookItem[]>([])
@@ -22,6 +24,7 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
   const [loading, setLoading] = useState(true)
   const [rotatedSecret, setRotatedSecret] = useState<string | null>(null)
   const [loadError, setLoadError] = useState(false)
+  const [creating, setCreating] = useState(false)
 
   const load = async () => {
     setLoading(true)
@@ -53,6 +56,8 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
       onToast('error', 'Select at least one event')
       return
     }
+    if (creating) return
+    setCreating(true)
     try {
       const created = await mailforgeApi.createWebhook({
         url: url.trim(),
@@ -67,6 +72,8 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
       await load()
     } catch (err) {
       onToast('error', 'Create failed', err instanceof Error ? err.message : undefined)
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -154,7 +161,7 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
           <span>{t('webhookIncludeOtp')}</span>
         </label>
 
-        <button type="submit" className="mf-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium">
+        <button type="submit" disabled={creating} className="mf-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-60">
           <Plus className="h-4 w-4" /> {t('webhookCreateBtn')}
         </button>
       </form>

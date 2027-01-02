@@ -189,8 +189,12 @@ async def test_e2e_ingest_bangla_otp_dedupe_attachment_leak_and_rules(phase6_env
     assert detail["leak_flagged"] is False
     att_id = detail["attachments"][0]["id"]
     r_att = await client.get(f"/api/v1/messages/{msg_id}/attachments/{att_id}")
-    # Attachment bodies are not persisted; a fake empty 200 download is a bug.
-    assert r_att.status_code == 501
+    # Attachment bodies are stored encrypted and served as a download:
+    # always octet-stream + attachment disposition, never inline HTML.
+    assert r_att.status_code == 200
+    assert r_att.content == b"<html><script>alert(1)</script></html>"
+    assert r_att.headers["content-type"].startswith("application/octet-stream")
+    assert r_att.headers["content-disposition"].startswith("attachment;")
 
     # Leak detector flags second sender domain on same alias.
     raw2, hdrs2 = _build_signed_eml(

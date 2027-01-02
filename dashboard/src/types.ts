@@ -23,6 +23,9 @@ export interface ProblemDetails {
   instance?: string
   code?: string
   errors?: string[]
+  /** MFA login challenge signalling (Core round-2 contract, feature-detected). */
+  mfa_required?: boolean
+  challenge_token?: string
 }
 
 export interface UserSessionInfo {
@@ -224,6 +227,8 @@ export interface AdminOverview {
     target: string
     created_at: string
   }>
+  /** Sub-endpoints (users/abuse/audit) that failed; lists may be incomplete. */
+  partial_errors?: string[]
 }
 
 export interface CursorPage<T> {

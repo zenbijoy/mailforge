@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from mailforge.config import Settings, get_settings
-from mailforge.db import set_tenant_context
+from mailforge.db import set_system_context, set_tenant_context
 from mailforge.errors import ProblemError
 from mailforge.models import User, UserSession
 from mailforge.security import constant_time_equals, sha256_hex
@@ -77,6 +77,15 @@ def get_session_cache(request: Request) -> SessionCache:
 async def get_db_session(request: Request) -> AsyncSession:
     factory = get_session_factory(request)
     async with factory() as session:
+        # Default to the system role: auth bootstrap (register/login,
+        # session/API-key lookup by hash) and ingest recipient lookup run
+        # before any tenant is known and cannot use tenant context.
+        # get_principal/get_current_session switch the session to the
+        # tenant role before any tenant handler body runs, and
+        # require_admin switches back to system for cross-tenant work.
+        # On PostgreSQL a session with no role assumed can read nothing,
+        # so this default is explicit rather than a silent bypass.
+        await set_system_context(session)
         yield session  # type: ignore[misc]
 
 
@@ -98,6 +107,9 @@ async def get_current_session(
             error_type="https://mailforge.dev/problems/unauthorized",
         )
 
+    # Bootstrap lookup by token hash runs under the system role; the
+    # session switches to the tenant role below once the user is known.
+    await set_system_context(db)
     token_hash = sha256_hex(raw_token)
     user_session = (
         await db.execute(select(UserSession).where(UserSession.token_hash == token_hash))
@@ -135,7 +147,7 @@ async def get_current_session(
             not csrf_header
             or not csrf_cookie
             or not constant_time_equals(csrf_header, csrf_cookie)
-            or not constant_time_equals(csrf_header, user_session.csrf_token)
+            or not constant_time_equals(sha256_hex(csrf_header), user_session.csrf_token)
         ):
             raise ProblemError(
                 status=403,

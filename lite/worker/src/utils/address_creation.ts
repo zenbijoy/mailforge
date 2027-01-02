@@ -3,6 +3,7 @@ import { CONSTANTS } from '../constants';
 import { AddressCreationSettings } from '../models';
 import { getBooleanValue, getIntValue, getJsonSetting, getRandomSubdomainDomains, getStringValue, trimLower as normalizeDomainValue } from '../utils';
 import { assertNotReservedLocalPart, isReservedLocalPart } from './reserved_names';
+import { randomStringFromCharset } from './address_policy';
 
 export const DEFAULT_NAME_REGEX = /[^a-z0-9]/g;
 const DEFAULT_RANDOM_SUBDOMAIN_LENGTH = 8;
@@ -31,17 +32,8 @@ export const generateRandomName = (c: Context<HonoCustomType>): string => {
 
     // CSPRNG: random addresses must not be predictable (Math.random
     // output can be reconstructed from observed values).
-    const charset = "abcdefghijklmnopqrstuvwxyz0123456789";
-    const buildName = (): string => {
-        const length = Math.max(minLength, 12);
-        const bytes = crypto.getRandomValues(new Uint8Array(length * 2));
-        let name = "";
-        for (const byte of bytes) {
-            if (byte < 252) name += charset.charAt(byte % charset.length);
-            if (name.length >= length) break;
-        }
-        return name.padEnd(length, "0").slice(0, length);
-    };
+    const buildName = (): string =>
+        randomStringFromCharset("abcdefghijklmnopqrstuvwxyz0123456789", Math.max(minLength, 12));
 
     const MAX_RANDOM_NAME_ATTEMPTS = 20;
     for (let attempt = 0; attempt < MAX_RANDOM_NAME_ATTEMPTS; attempt++) {
@@ -60,13 +52,7 @@ export const generateRandomSubdomain = (c: Context<HonoCustomType>): string => {
         Math.max(getIntValue(c.env.RANDOM_SUBDOMAIN_LENGTH, DEFAULT_RANDOM_SUBDOMAIN_LENGTH), 1),
         63
     );
-    const bytes = crypto.getRandomValues(new Uint8Array(length * 2));
-    let subdomain = "";
-    for (const byte of bytes) {
-        if (byte < 252) subdomain += charset.charAt(byte % charset.length);
-        if (subdomain.length >= length) break;
-    }
-    return subdomain.padEnd(length, "0").slice(0, length);
+    return randomStringFromCharset(charset, length);
 }
 
 export const allowRandomSubdomainForDomain = (

@@ -13,7 +13,7 @@ import re
 import sys
 from collections.abc import Sequence
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -31,11 +31,26 @@ def parse_ttl(raw: str) -> int:
     return seconds
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x80-\x9f]")
+
+
+def _sanitize_terminal(value: object) -> str:
+    """Server-supplied text must not inject terminal escape sequences."""
+    return _CONTROL_RE.sub(" ", str(value))[:300]
+
+
 def _get_config() -> tuple[str, str]:
     api_key = os.environ.get("MAILFORGE_API_KEY", "").strip()
     base_url = os.environ.get("MAILFORGE_BASE_URL", "http://127.0.0.1:8000").strip().rstrip("/")
     if not api_key:
         raise RuntimeError("MAILFORGE_API_KEY environment variable is required")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in api_key):
+        raise RuntimeError("MAILFORGE_API_KEY must not contain whitespace or control characters")
+    parts = urlsplit(base_url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise RuntimeError("MAILFORGE_BASE_URL must be an http(s) URL with a host")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise RuntimeError("MAILFORGE_BASE_URL must not contain credentials, query, or fragment")
     return base_url, api_key
 
 
@@ -49,6 +64,16 @@ def _ttl_arg(raw: str) -> int:
         return parse_ttl(raw)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _timeout_arg(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"Invalid timeout '{raw}' (expected 1-60)") from None
+    if not 1 <= value <= 60:
+        raise argparse.ArgumentTypeError("Timeout must be between 1 and 60 seconds")
+    return value
 
 
 def _limit_arg(raw: str) -> int:
@@ -87,13 +112,18 @@ def _request(
         except ValueError:
             body = None
         if isinstance(body, dict):
-            detail = body.get("detail") or body.get("title") or detail
+            raw_detail = body.get("detail") or body.get("title")
+            if isinstance(raw_detail, str) and raw_detail:
+                detail = _sanitize_terminal(raw_detail)
         elif resp.text.strip():
-            detail = resp.text.strip()[:300]
+            detail = _sanitize_terminal(resp.text.strip())
         raise RuntimeError(f"API error ({resp.status_code}): {detail}")
     if resp.status_code == 204 or not resp.content:
         return None
-    return resp.json()
+    try:
+        return resp.json()
+    except ValueError:
+        raise RuntimeError("API returned a non-JSON response") from None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -131,7 +161,9 @@ def build_parser() -> argparse.ArgumentParser:
     # wait-otp
     wait = sub.add_parser("wait-otp", help="Wait for an OTP code in a temporary inbox")
     wait.add_argument("inbox_id", help="Temporary inbox ID from `inbox create`")
-    wait.add_argument("--timeout", type=int, default=30, help="Seconds to wait, 1-60 (default 30)")
+    wait.add_argument(
+        "--timeout", type=_timeout_arg, default=30, help="Seconds to wait, 1-60 (default 30)"
+    )
     wait.add_argument("--json", action="store_true", dest="as_json", help="Print full JSON")
 
     # messages
@@ -175,7 +207,9 @@ def main(
         return 2
 
     try:
-        with httpx.Client(base_url=base_url, timeout=65.0, transport=transport) as client:
+        with httpx.Client(
+            base_url=base_url, timeout=65.0, transport=transport, trust_env=False
+        ) as client:
             if args.command == "inbox":
                 if args.action == "create":
                     payload: dict[str, Any] = {"ttl_seconds": args.ttl}
@@ -203,7 +237,7 @@ def main(
                     )
                     print(f"Deleted inbox {args.inbox_id}")
             elif args.command == "wait-otp":
-                timeout = max(1, min(args.timeout, 60))
+                timeout = args.timeout
                 data = _request(
                     client,
                     "GET",

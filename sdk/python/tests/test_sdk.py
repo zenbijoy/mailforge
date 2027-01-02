@@ -374,3 +374,69 @@ def test_additional_endpoint_parity() -> None:
     assert ("PATCH", "/api/v1/messages/m1") in calls
     assert ("DELETE", "/api/v1/webhooks/wh-1") in calls
     assert ("DELETE", "/api/v1/api-keys/k1") in calls
+
+
+def test_config_and_model_robustness() -> None:
+    for bad_url in (
+        "ftp://x.example",
+        "https://user:pass@x.example",
+        "https://x.example/?q=1",
+        "not-a-url",
+    ):
+        with pytest.raises(ValueError):
+            MailForgeClient(bad_url, "mf_live_test")
+    with pytest.raises(ValueError):
+        MailForgeClient("https://x.example", "key with spaces")
+    with pytest.raises(ValueError):
+        MailForgeClient("https://x.example", "mf_live_test", timeout=0)
+    from mailforge_sdk.models import MessageSummary, OtpResult, PaginatedMessages
+
+    msg = MessageSummary.from_dict({"id": None, "subject": None, "is_read": "false"})
+    assert msg.id == "" and msg.subject == "" and msg.is_read is False
+    assert OtpResult.from_dict({"confidence": "high"}).confidence == 0.0
+    assert PaginatedMessages.from_dict({"items": "nope"}).items == []
+    assert MessageSummary.from_dict(None).subject == ""  # type: ignore[arg-type]
+
+
+def test_webhook_verifier_hostile_timestamp() -> None:
+    for ts in ("9" * 5000, "١٢٣٤٥٦٧٨٩٠", "²³"):
+        assert (
+            verify_webhook_signature(
+                secret="whsec_" + base64.b64encode(b"k" * 32).decode(),
+                payload=b"{}",
+                webhook_id="msg_1",
+                webhook_timestamp=ts,
+                webhook_signature="v1,AAAA",
+                now_ts=1766830000,
+            )
+            is False
+        )
+
+
+def test_domains_and_attachment_and_non_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/domains" and request.method == "POST":
+            return httpx.Response(
+                201, json={"id": "d-1", "domain": "shop.example", "status": "pending"}
+            )
+        if path == "/api/v1/domains":
+            return httpx.Response(200, json={"items": [{"id": "d-1"}]})
+        if path.endswith("/verify"):
+            return httpx.Response(200, json={"id": "d-1", "status": "verified"})
+        if "/attachments/" in path:
+            assert "..%2F" in str(request.url)
+            return httpx.Response(200, content=b"\x89PNG")
+        if path == "/api/v1/usage":
+            return httpx.Response(200, text="<html>proxy error</html>")
+        return httpx.Response(204)
+
+    client = MailForgeClient(
+        "https://api.example.com", "mf_live_test", transport=httpx.MockTransport(handler)
+    )
+    assert client.create_domain("shop.example")["status"] == "pending"
+    assert client.list_domains() == [{"id": "d-1"}]
+    assert client.verify_domain("d-1")["status"] == "verified"
+    assert client.download_attachment("m-1", "../../aliases") == b"\x89PNG"
+    with pytest.raises(MailForgeAPIError):
+        client.get_usage()

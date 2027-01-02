@@ -33,7 +33,8 @@ export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) 
         console.log("No auto cleanup settings found, skipping cleanup.");
         return;
     }
-    console.log("autoCleanupSetting:", JSON.stringify(autoCleanupSetting));
+    // Do not log the full settings: custom SQL cleanup statements are operator config.
+    console.log("autoCleanupSetting loaded");
     if (autoCleanupSetting.enableMailsAutoCleanup) {
         try {
             await cleanup(
@@ -112,7 +113,7 @@ export async function scheduled(event: ScheduledEvent, env: Bindings, ctx: any) 
         }
     }
     // Execute custom SQL cleanup tasks
-    if (autoCleanupSetting.customSqlCleanupList && autoCleanupSetting.customSqlCleanupList.length > 0) {
+    if (Array.isArray(autoCleanupSetting.customSqlCleanupList) && autoCleanupSetting.customSqlCleanupList.length > 0) {
         for (const customSql of autoCleanupSetting.customSqlCleanupList) {
             if (customSql.enabled && customSql.sql) {
                 try {

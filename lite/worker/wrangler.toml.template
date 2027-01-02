@@ -64,6 +64,9 @@ DOMAINS = [ "example.com" ]
 # ENABLE_CHECK_JUNK_MAIL = true
 # JUNK_MAIL_CHECK_LIST = ["spf", "dkim", "dmarc"]
 # REMOVE_EXCEED_SIZE_ATTACHMENT = true
+# transferAddress: inbox history transfers with the address name by default.
+# Set false to wipe the previous owner's inbox history during transfer:
+# TRANSFER_ADDRESS_KEEP_HISTORY = false
 # ENABLE_MAIL_GZIP = true
 
 [[d1_databases]]

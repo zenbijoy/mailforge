@@ -6,6 +6,7 @@ import { unbindTelegramByAddress } from '../telegram_api/common';
 import i18n from '../i18n';
 import { updateAddressUpdatedAt, commonGetUserRole, handleListQuery, hideObjectFields } from '../common';
 import { isAddressExpired } from '../utils/address_expiry';
+import { shouldKeepTransferHistory } from '../utils/address_policy';
 
 export const getBindedAddressById = async (
     c: Context<HonoCustomType>,
@@ -247,8 +248,18 @@ const UserBindAddressModule = {
         // The address delete is guarded on no binding remaining, and the
         // final bind insert fails (rolling everything back) if the name
         // was not actually freed.
+        // History is keyed by address name and transfers with it by
+        // default (pre-existing semantics, owner decision pending).
+        // TRANSFER_ADDRESS_KEEP_HISTORY=false wipes it in the same batch.
+        const keepHistory = shouldKeepTransferHistory(
+            (c.env as Record<string, unknown>).TRANSFER_ADDRESS_KEEP_HISTORY);
         try {
             const results = await c.env.DB.batch([
+                ...(keepHistory ? [] : [
+                    c.env.DB.prepare(`DELETE FROM raw_mails WHERE address = ?`).bind(address),
+                    c.env.DB.prepare(`DELETE FROM sendbox WHERE address = ?`).bind(address),
+                    c.env.DB.prepare(`DELETE FROM auto_reply_mails WHERE address = ?`).bind(address),
+                ]),
                 c.env.DB.prepare(
                     `DELETE FROM users_address WHERE user_id = ? AND address_id = ?`
                 ).bind(user_id, address_id),
@@ -271,7 +282,12 @@ const UserBindAddressModule = {
                 ).bind(target_user_id, address),
             ]);
             const changes = results.map((result) => result.meta?.changes ?? 0);
-            if (!results.every((result) => result.success) || changes.some((count) => count !== 1)) {
+            // History wipes may change any number of rows; the four
+            // transfer statements after them must each change exactly 1.
+            const transferChanges = keepHistory ? changes : changes.slice(3);
+            if (!results.every((result) => result.success)
+                || transferChanges.length !== 4
+                || transferChanges.some((count) => count !== 1)) {
                 return c.text(msgs.OperationFailedMsg, 500)
             }
         } catch (e) {

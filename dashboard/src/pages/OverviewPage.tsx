@@ -61,11 +61,13 @@ export function OverviewPage({
   const [loadError, setLoadError] = useState(false)
   const [reloadTick, setReloadTick] = useState(0)
   const [busy, setBusy] = useState(false)
+  const [partialError, setPartialError] = useState(false)
 
   useEffect(() => {
     let active = true
     setLoading(true)
     setLoadError(false)
+    setPartialError(false)
     Promise.allSettled([
       mailforgeApi.getUsage(),
       mailforgeApi.listMessages({ folder: 'inbox' }),
@@ -76,8 +78,11 @@ export function OverviewPage({
         if (u.status === 'fulfilled') setUsage(u.value)
         if (m.status === 'fulfilled') setRecent(m.value.items.slice(0, 6))
         if (o.status === 'fulfilled') { setOtps(o.value.items.slice(0, 4)); setOtpTotal(o.value.items.length) }
-        if (u.status === 'rejected' && m.status === 'rejected' && o.status === 'rejected') {
+        const rejected = [u, m, o].filter((r) => r.status === 'rejected').length
+        if (rejected === 3) {
           setLoadError(true)
+        } else if (rejected > 0) {
+          setPartialError(true)
         }
       })
       .finally(() => {
@@ -172,6 +177,11 @@ export function OverviewPage({
           retryLabel={t('retry')}
           onRetry={() => setReloadTick((v) => v + 1)}
         />
+      )}
+      {partialError && !loadError && (
+        <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+          {t('partialLoadWarning')}
+        </p>
       )}
 
       {/* Signature live architecture pipeline strip */}

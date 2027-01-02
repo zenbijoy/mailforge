@@ -18,7 +18,7 @@ import {
     DEFAULT_NAME_REGEX, generateRandomSubdomain, getAddressCreationSubdomainMatchStatus, getNameRegex,
 } from './utils/address_creation';
 import { assertNotReservedLocalPart } from './utils/reserved_names';
-import { buildTombstoneInsertSql, CANONICAL_ADDRESS_EXPR, normalizeAddress, type NormalizedAddress, type TombstoneReason } from './utils/address_policy';
+import { buildTombstoneInsertSql, CANONICAL_ADDRESS_EXPR, isValidCleanupDays, normalizeAddress, randomStringFromCharset, type NormalizedAddress, type TombstoneReason } from './utils/address_policy';
 
 const MAX_RANDOM_SUBDOMAIN_ATTEMPTS = 5;
 
@@ -120,16 +120,7 @@ export function updateUserAddressesUpdatedAt(
 
 export const generateRandomPassword = (): string => {
     // Address passwords are credentials: CSPRNG, never Math.random.
-    const charset = "abcdefghijklmnopqrstuvwxyz0123456789";
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    let password = "";
-    for (const byte of bytes) {
-        // 252 = largest multiple of 36 below 256; reject above it to
-        // avoid modulo bias.
-        if (byte < 252) password += charset.charAt(byte % charset.length);
-        if (password.length >= 12) break;
-    }
-    return password.padEnd(12, "0").slice(0, 12);
+    return randomStringFromCharset("abcdefghijklmnopqrstuvwxyz0123456789", 12);
 }
 
 const generatePasswordForAddress = async (
@@ -296,7 +287,7 @@ export const newAddress = async (
         if (createAddressDefaultDomainFirst) {
             domain = normalizeDomainValue(allowDomains[0]);
         } else {
-            domain = normalizeDomainValue(allowDomains[Math.floor(Math.random() * allowDomains.length)]);
+            domain = normalizeDomainValue(allowDomains[crypto.getRandomValues(new Uint32Array(1))[0] % allowDomains.length]);
         }
     } else if (typeof domain === "string") {
         domain = normalizeDomainValue(domain);
@@ -409,7 +400,7 @@ export const cleanup = async (
         return false;
     }
     const msgs = i18n.getMessagesbyContext(c);
-    if (!cleanType || (cleanType !== "expiredAddress" && (typeof cleanDays !== 'number' || cleanDays < 0 || cleanDays > 1000))) {
+    if (!cleanType || (cleanType !== "expiredAddress" && !isValidCleanupDays(cleanDays))) {
         throw new Error(msgs.InvalidCleanupConfigMsg)
     }
     let cleanupBatchSize = getIntValue(c.env.CLEANUP_BATCH_SIZE, 3000);
@@ -649,10 +640,10 @@ export const handleListQuery = async (
     if (typeof offset === "string") {
         offset = parseInt(offset);
     }
-    if (!limit || limit < 0 || limit > 100) {
+    if (!limit || !Number.isInteger(limit) || limit < 0 || limit > 100) {
         return c.text(msgs.InvalidLimitMsg, 400)
     }
-    if (offset == null || offset == undefined || offset < 0) {
+    if (offset == null || offset == undefined || !Number.isInteger(offset) || offset < 0) {
         return c.text(msgs.InvalidOffsetMsg, 400)
     }
     const orderClause = orderBy || 'id desc';
@@ -813,14 +804,22 @@ export async function sendWebhook(
     const body = formatWebhookBody(settings.body, formatMap);
     let response: Response;
     try {
+        const method = typeof settings.method === 'string'
+            ? settings.method.toUpperCase() : 'POST';
+        if (!['POST', 'PUT', 'PATCH'].includes(method)) {
+            return { success: false, message: 'send webhook error: unsupported method' };
+        }
         response = await fetch(settings.url, {
-            method: settings.method,
+            method,
             headers,
             body: body,
             // Do not follow redirects: a public URL must not bounce the
             // request (with mail content) to a private/internal target.
+            // A hung endpoint must not stall inbound mail handling.
             redirect: 'manual',
+            signal: AbortSignal.timeout(10_000),
         });
+        await response.body?.cancel().catch(() => undefined);
     } catch (error) {
         console.log("send webhook error", error);
         return { success: false, message: `send webhook error: ${error instanceof Error ? error.message : String(error)}` };

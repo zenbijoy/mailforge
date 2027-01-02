@@ -10,14 +10,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import text
 
-from mailforge.api_v1 import api_v1_router, ingest_router
+from mailforge.api_v1 import _load_kill_switches, api_v1_router, ingest_router
 from mailforge.audit import configure_logging
 from mailforge.auth import router as auth_router
 from mailforge.config import Settings, get_settings
-from mailforge.db import build_engine, build_session_factory
+from mailforge.db import build_engine, build_session_factory, set_system_context
 from mailforge.deps import NullSessionCache
-from mailforge.errors import register_exception_handlers
+from mailforge.errors import problem_response, register_exception_handlers
+from mailforge.events import EventBus
+from mailforge.rate_limit import RateLimiter
 from mailforge.schemas import HealthResponse
+from mailforge.security import sha256_hex
+from mailforge.system_email import UnconfiguredTransport, build_transport
+
+# Per-principal (or per-IP when anonymous) API ceiling. Auth endpoints
+# enforce much stricter per-action limits in the auth router itself.
+API_RATE_LIMIT = 600
+API_RATE_WINDOW_SECONDS = 60.0
 
 
 def create_app(
@@ -38,6 +47,16 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # Mirror DB kill switches into app.state for the synchronous
+        # auth.register check; the DB row remains the source of truth and
+        # every api_v1 load/save refreshes the mirror.
+        try:
+            async with session_factory() as db:
+                await set_system_context(db)
+                switches = await _load_kill_switches(db)
+                _app.state.kill_switches = switches
+        except Exception as exc:  # tables may not exist yet in dev/test
+            _app.state.kill_switches_load_error = type(exc).__name__
         try:
             yield
         finally:
@@ -54,6 +73,22 @@ def create_app(
     app.state.engine = engine
     app.state.session_factory = session_factory
     app.state.session_cache = NullSessionCache()
+    app.state.rate_limiter = RateLimiter()
+    app.state.system_email_transport = build_transport(cfg)
+    app.state.system_email_tasks = set()
+    if isinstance(app.state.system_email_transport, UnconfiguredTransport) and (
+        cfg.app_env in {"staging", "prod"}
+    ):
+        # Fail-closed is safe but onboarding-blocking: say so at startup,
+        # not only when the first user tries to register.
+        import logging
+
+        logging.getLogger("mailforge.system_email").error(
+            "system email is not configured; verification/password-reset "
+            "mail will NOT be sent (set MF_BREVO_API_KEY and "
+            "MF_SYSTEM_EMAIL_FROM, see ADR-006)"
+        )
+    app.state.event_bus = EventBus()
 
     register_exception_handlers(app)
 
@@ -63,8 +98,53 @@ def create_app(
             allow_origins=cfg.allowed_origins,
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Content-Type", cfg.csrf_header_name, "Idempotency-Key"],
+            allow_headers=[
+                "Content-Type",
+                cfg.csrf_header_name,
+                "Idempotency-Key",
+                "Authorization",
+                "X-Api-Key",
+            ],
         )
+
+    @app.middleware("http")
+    async def _rate_limit(request: Request, call_next: object) -> Response:
+        # Real enforcement behind the X-RateLimit-* headers (previously
+        # static decoration). In-process counters: see rate_limit.py.
+        if not request.url.path.startswith("/api/v1/"):
+            return await call_next(request)  # type: ignore[misc]
+        identity = (
+            request.cookies.get(cfg.session_cookie_name)
+            or request.headers.get("x-api-key")
+            or request.headers.get("authorization")
+            or ""
+        )
+        client_ip = request.client.host if request.client else "unknown"
+        key = f"api:{client_ip}:{sha256_hex(identity)[:16] if identity else 'anon'}"
+        decision = app.state.rate_limiter.check(
+            key, limit=API_RATE_LIMIT, window_seconds=API_RATE_WINDOW_SECONDS
+        )
+        headers = {
+            "X-RateLimit-Limit": str(decision.limit),
+            "X-RateLimit-Remaining": str(decision.remaining),
+            "X-RateLimit-Reset": str(int(decision.reset_at)),
+        }
+        if not decision.allowed:
+            return problem_response(
+                status=429,
+                title="Too Many Requests",
+                detail="Rate limit exceeded. Try again later.",
+                error_type="https://mailforge.dev/problems/rate-limited",
+                instance=request.url.path,
+                headers={**headers, "Retry-After": str(decision.retry_after)},
+            )
+        response: Response = await call_next(request)  # type: ignore[misc]
+        # A stricter per-action auth limit may already have set these
+        # (e.g. its 429); keep the more specific values.
+        if "x-ratelimit-limit" not in response.headers:
+            for name, value in headers.items():
+                response.headers[name] = value
+        return response
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next: object) -> Response:

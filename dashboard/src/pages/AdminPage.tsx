@@ -78,6 +78,12 @@ export function AdminPage({ t, onToast }: AdminPageProps) {
         <p className="font-medium">{t('adminNoMailBanner')}</p>
       </div>
 
+      {data && data.partial_errors && data.partial_errors.length > 0 && (
+        <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+          {t('partialLoadWarning')} ({data.partial_errors.join(', ')})
+        </p>
+      )}
+
       {loading ? (
         <div className="mf-card p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
       ) : loadError || !data ? (

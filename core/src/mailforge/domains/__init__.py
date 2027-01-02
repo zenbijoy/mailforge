@@ -12,8 +12,10 @@ from mailforge.domains.verification import (
     DomainVerificationResult,
     build_expected_dns_records,
     generate_verification_token,
+    make_default_async_resolver,
     normalize_custom_domain,
     verify_domain_dns,
+    verify_domain_dns_async,
 )
 
 __all__ = [
@@ -26,6 +28,8 @@ __all__ = [
     "StalwartJmapConfig",
     "build_expected_dns_records",
     "generate_verification_token",
+    "make_default_async_resolver",
     "normalize_custom_domain",
     "verify_domain_dns",
+    "verify_domain_dns_async",
 ]

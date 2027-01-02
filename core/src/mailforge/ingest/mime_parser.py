@@ -71,6 +71,9 @@ class AttachmentInfo:
     sha256: str
     is_inline: bool
     is_dangerous_inline: bool
+    # Decoded body, bounded by the parser's decoded-total cap. Stored
+    # encrypted at ingest (per-file cap); never rendered inline.
+    content: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -298,6 +301,7 @@ def parse_email_bytes(
                     sha256=hashlib.sha256(raw_bytes).hexdigest(),
                     is_inline=(disposition == "inline"),
                     is_dangerous_inline=_is_dangerous_inline(safe_name, content_type),
+                    content=raw_bytes,
                 )
             )
             return
@@ -316,6 +320,7 @@ def parse_email_bytes(
                     sha256=hashlib.sha256(raw_bytes).hexdigest(),
                     is_inline=(disposition == "inline"),
                     is_dangerous_inline=_is_dangerous_inline(safe_name, content_type),
+                    content=raw_bytes,
                 )
             )
 

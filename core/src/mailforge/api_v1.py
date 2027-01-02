@@ -31,7 +31,7 @@ from mailforge.advanced import (
 )
 from mailforge.audit import record_audit_log
 from mailforge.config import Settings
-from mailforge.db import set_tenant_context
+from mailforge.db import set_system_context, set_tenant_context
 from mailforge.deps import get_app_settings, get_db_session
 from mailforge.domains import (
     DomainPolicyError,
@@ -39,15 +39,21 @@ from mailforge.domains import (
     generate_verification_token,
     normalize_custom_domain,
     verify_domain_dns,
+    verify_domain_dns_async,
 )
 from mailforge.errors import ProblemError, not_found_error
+from mailforge.events import build_tenant_event, default_event_bus
 from mailforge.ingest import (
     EncryptedPayload,
     IngestPolicy,
     IngestRequest,
     RecipientLookup,
+    build_attachment_aad,
     build_message_aad,
+    build_push_auth_aad,
+    decrypt_bytes,
     decrypt_text,
+    encrypt_bytes,
     encrypt_text,
     handle_ingest,
     parse_email_bytes,
@@ -63,9 +69,10 @@ from mailforge.mfa import (
     is_admin_mfa_enforced,
     is_webauthn_available,
     require_admin_mfa,
-    verify_recovery_code_hash,
     verify_totp_code,
 )
+from mailforge.mfa_service import claim_totp_step as _claim_totp_step
+from mailforge.mfa_service import consume_recovery_code as _consume_recovery_code
 from mailforge.models import (
     AbuseReport,
     AddressTombstone,
@@ -76,6 +83,7 @@ from mailforge.models import (
     DomainVerification,
     EmailAlias,
     EmailMessageMetadata,
+    IdempotencyKey,
     InboundReceipt,
     Mailbox,
     MessageContent,
@@ -86,6 +94,8 @@ from mailforge.models import (
     PushSubscription,
     SenderRule,
     Subscription,
+    SystemSetting,
+    TelegramSubscription,
     User,
     UserProfile,
     UserSession,
@@ -108,6 +118,7 @@ from mailforge.security import (
     generate_api_key,
     sha256_hex,
     uuid7,
+    verify_password,
 )
 from mailforge.security import unwrap_dek as unwrap_dek_b64
 from mailforge.webhooks import SSRFBlockedError, validate_webhook_url
@@ -146,62 +157,111 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
+_KILL_SWITCH_DEFAULTS: dict[str, Any] = {
+    "signups_paused": False,
+    "temp_inboxes_paused": False,
+    "paused_domains": [],
+}
+_KILL_SWITCHES_SETTING_KEY = "kill_switches"
+
+
 def _get_kill_switches(request: Request) -> dict[str, Any]:
+    """In-process mirror of the DB kill switches.
+
+    Kept because auth.register (Area A) still reads
+    ``app.state.kill_switches`` synchronously; every DB load/save below
+    refreshes the mirror. The database row is the source of truth shared
+    by all processes.
+    """
     state = request.app.state
     if not hasattr(state, "kill_switches"):
-        state.kill_switches = {
-            "signups_paused": False,
-            "temp_inboxes_paused": False,
-            "paused_domains": [],
-        }
+        state.kill_switches = dict(_KILL_SWITCH_DEFAULTS)
     return state.kill_switches
 
 
+async def _load_kill_switches(db: AsyncSession, request: Request | None = None) -> dict[str, Any]:
+    """Load kill switches from ``system_settings`` (defaults if unset)."""
+    row = (
+        await db.execute(
+            select(SystemSetting).where(SystemSetting.key == _KILL_SWITCHES_SETTING_KEY)
+        )
+    ).scalar_one_or_none()
+    switches = dict(_KILL_SWITCH_DEFAULTS)
+    if row is not None and isinstance(row.value_json, dict):
+        switches.update(
+            {k: row.value_json[k] for k in _KILL_SWITCH_DEFAULTS if k in row.value_json}
+        )
+    if request is not None:
+        request.app.state.kill_switches = dict(switches)
+    return switches
+
+
+async def _save_kill_switches(
+    db: AsyncSession, switches: dict[str, Any], request: Request | None = None
+) -> None:
+    row = (
+        await db.execute(
+            select(SystemSetting).where(SystemSetting.key == _KILL_SWITCHES_SETTING_KEY)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        db.add(SystemSetting(key=_KILL_SWITCHES_SETTING_KEY, value_json=dict(switches)))
+    else:
+        row.value_json = dict(switches)
+    await db.flush()
+    if request is not None:
+        request.app.state.kill_switches = dict(switches)
+
+
 _IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
-_IDEMPOTENCY_MAX_ENTRIES = 10_000
 
 
-def _get_idempotency_store(
-    request: Request,
-) -> dict[tuple[str, str, str], tuple[str, float, dict[str, Any]]]:
-    state = request.app.state
-    if not hasattr(state, "idempotency_store"):
-        state.idempotency_store = {}
-    return state.idempotency_store
+def _idempotency_fingerprint(payload: BaseModel) -> str:
+    return hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
 
 
-def _idempotency_lookup(
-    request: Request, *, user_id: UUID, route: str, key: str | None, payload: BaseModel
+async def _idempotency_lookup(
+    db: AsyncSession, *, user_id: UUID, route: str, key: str | None, payload: BaseModel
 ) -> dict[str, Any] | None:
-    """Return the cached response for a replayed create, or None.
+    """DB-backed replay lookup; key is bound to a payload fingerprint.
 
-    The key is bound to a payload fingerprint: reusing a key with a
-    different payload is a 409, not a silent replay of the first result.
-    Entries expire after 24 h and the store is size-capped.
+    Reusing a key with a different payload is a 409, not a silent replay.
+    Entries expire after 24 h. Tenant RLS scopes rows to the owner.
     """
     if not key:
         return None
-    store = _get_idempotency_store(request)
-    fingerprint = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
-    entry = store.get((str(user_id), route, key))
-    if entry is None:
+    if len(key) > 255:
+        raise ProblemError(
+            status=400, title="Invalid Idempotency-Key", detail="Idempotency-Key is too long."
+        )
+    row = (
+        await db.execute(
+            select(IdempotencyKey).where(
+                IdempotencyKey.user_id == user_id,
+                IdempotencyKey.route == route,
+                IdempotencyKey.idempotency_key == key,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
         return None
-    stored_fingerprint, stored_at, result = entry
-    if _time.time() - stored_at > _IDEMPOTENCY_TTL_SECONDS:
-        del store[(str(user_id), route, key)]
+    expires = _ensure_utc(row.expires_at)
+    if expires is None or expires <= datetime.now(UTC):
+        await db.delete(row)
+        await db.flush()
         return None
-    if stored_fingerprint != fingerprint:
+    if row.payload_fingerprint != _idempotency_fingerprint(payload):
         raise ProblemError(
             status=409,
             title="Idempotency Key Reused",
             detail="This Idempotency-Key was already used with a different payload.",
             error_type="https://mailforge.dev/problems/idempotency-key-reused",
         )
-    return copy.deepcopy(result)
+    return copy.deepcopy(row.response_json)
 
 
-def _idempotency_store_result(
-    request: Request,
+async def _idempotency_store_result(
+    db: AsyncSession,
     *,
     user_id: UUID,
     route: str,
@@ -209,26 +269,38 @@ def _idempotency_store_result(
     payload: BaseModel,
     result: dict[str, Any],
 ) -> None:
+    """Stage the replay row in the caller's transaction (atomic with create)."""
     if not key:
         return
-    store = _get_idempotency_store(request)
-    now = _time.time()
-    expired = [k for k, (_, ts, _) in store.items() if now - ts > _IDEMPOTENCY_TTL_SECONDS]
-    for k in expired:
-        del store[k]
-    while len(store) >= _IDEMPOTENCY_MAX_ENTRIES:
-        store.pop(next(iter(store)))
-    fingerprint = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
-    store[(str(user_id), route, key)] = (fingerprint, now, copy.deepcopy(result))
+    db.add(
+        IdempotencyKey(
+            user_id=user_id,
+            route=route,
+            idempotency_key=key,
+            payload_fingerprint=_idempotency_fingerprint(payload),
+            response_json=copy.deepcopy(result),
+            expires_at=datetime.now(UTC) + timedelta(seconds=_IDEMPOTENCY_TTL_SECONDS),
+        )
+    )
+    await db.flush()
 
 
-def _apply_rate_limit_headers(
-    response: Response, *, limit: int = 120, remaining: int = 119
-) -> None:
-    reset = int(datetime.now(UTC).timestamp()) + 60
-    response.headers["X-RateLimit-Limit"] = str(limit)
-    response.headers["X-RateLimit-Remaining"] = str(remaining)
-    response.headers["X-RateLimit-Reset"] = str(reset)
+async def _commit_or_replay(
+    db: AsyncSession, *, user_id: UUID, route: str, key: str | None, payload: BaseModel
+) -> dict[str, Any] | None:
+    """Commit a create; on an idempotency race return the winner's response."""
+    try:
+        await db.commit()
+        return None
+    except IntegrityError:
+        await db.rollback()
+        if key:
+            cached = await _idempotency_lookup(
+                db, user_id=user_id, route=route, key=key, payload=payload
+            )
+            if cached is not None:
+                return cached
+        raise
 
 
 def _parse_uuid(raw_id: str, *, label: str = "Resource") -> UUID:
@@ -343,6 +415,10 @@ async def get_principal(
     if not api_key_raw and auth_header.lower().startswith("bearer "):
         api_key_raw = auth_header[7:].strip()
 
+    # Bootstrap lookups (api_keys / user_sessions by hash) run under the
+    # system role; the session switches to the tenant role once the user
+    # is known, before any handler body executes.
+    await set_system_context(db)
     now = datetime.now(UTC)
     if api_key_raw:
         if not api_key_raw.startswith("mf_live_"):
@@ -390,7 +466,7 @@ async def get_principal(
             not csrf_header
             or not csrf_cookie
             or not constant_time_equals(csrf_header, csrf_cookie)
-            or not constant_time_equals(csrf_header, user_session.csrf_token)
+            or not constant_time_equals(sha256_hex(csrf_header), user_session.csrf_token)
         ):
             raise ProblemError(
                 status=403,
@@ -437,6 +513,7 @@ async def require_session_principal(
 async def require_admin(
     principal: Principal = Depends(require_session_principal),
     settings: Settings = Depends(get_app_settings),
+    db: AsyncSession = Depends(get_db_session),
 ) -> Principal:
     if not principal.user.is_admin:
         raise ProblemError(
@@ -450,6 +527,10 @@ async def require_admin(
         is_mfa_verified=bool(principal.session and principal.session.is_admin_verified),
         app_env=settings.app_env,
     )
+    # Admin aggregates/suspends are cross-tenant by design: run them under
+    # the system role instead of the admin's own tenant context (which
+    # would silently scope every count to the admin's own rows).
+    await set_system_context(db)
     return principal
 
 
@@ -644,10 +725,12 @@ class _SqlAlchemyIngestStore:
         db: AsyncSession,
         settings: Settings,
         paused_domains: list[str],
+        event_bus: Any | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.paused_domains = {d.lower() for d in paused_domains}
+        self.event_bus = event_bus
 
     async def lookup_recipient(self, recipient_normalized: str) -> RecipientLookup:
         if "@" in recipient_normalized:
@@ -774,6 +857,7 @@ class _SqlAlchemyIngestStore:
             .scalars()
             .all()
         )
+
         def _rule_spec(r: SenderRule) -> SenderRuleSpec:
             # "allow" is a list type with no folder action; mapping it to
             # action="spam" sent allowlisted mail to spam. "block" means
@@ -873,14 +957,30 @@ class _SqlAlchemyIngestStore:
         )
 
         for att in parsed.attachments:
+            att_id = uuid7()
+            content_ciphertext: bytes | None = None
+            content_nonce: bytes | None = None
+            if att.content and len(att.content) <= self.settings.attachment_max_bytes:
+                enc_att = encrypt_bytes(
+                    dek,
+                    att.content,
+                    build_attachment_aad(str(uid), str(msg_id), str(att_id)),
+                    key_version=mailbox.kek_version,
+                )
+                content_ciphertext = enc_att.ciphertext
+                content_nonce = enc_att.nonce
             self.db.add(
                 AttachmentMetadata(
+                    id=att_id,
                     user_id=uid,
                     message_id=msg_id,
                     filename_sanitized=att.filename[:255],
-                    mime_type="application/octet-stream",
+                    mime_type=(att.content_type or "application/octet-stream")[:127],
                     size_bytes=att.size_bytes,
                     sha256_hex=att.sha256,
+                    content_ciphertext=content_ciphertext,
+                    content_nonce=content_nonce,
+                    content_key_version=mailbox.kek_version,
                 )
             )
 
@@ -923,14 +1023,14 @@ class _SqlAlchemyIngestStore:
             message_id=msg_id,
         )
         self.db.add(receipt)
-        self.db.add(
-            OutboxEvent(
-                user_id=uid,
-                event_type="otp.detected" if otp_res.status == "confirmed" else "message.received",
-                payload_json={"message_id": str(msg_id), "alias_id": str(aid)},
-                status="pending",
-            )
+        event_type = "otp.detected" if otp_res.status == "confirmed" else "message.received"
+        outbox_event = OutboxEvent(
+            user_id=uid,
+            event_type=event_type,
+            payload_json={"message_id": str(msg_id), "alias_id": str(aid)},
+            status="pending",
         )
+        self.db.add(outbox_event)
 
         try:
             await self.db.commit()
@@ -939,6 +1039,19 @@ class _SqlAlchemyIngestStore:
             existing = await self.find_receipt(recipient_normalized, body_sha256)
             return False, existing or ""
 
+        # Instant in-process SSE delivery; the outbox row above is the
+        # durable record other processes poll. IDs only, never the code.
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                uid,
+                build_tenant_event(
+                    event_id=str(outbox_event.id),
+                    event_type=event_type,
+                    message_id=str(msg_id),
+                    alias_id=str(aid),
+                    created_at=now.isoformat(),
+                ),
+            )
         return True, str(receipt.id)
 
 
@@ -980,8 +1093,13 @@ async def internal_ingest(
         body=raw_body,
         content_type=request.headers.get("content-type", "message/rfc822"),
     )
-    switches = _get_kill_switches(request)
-    store = _SqlAlchemyIngestStore(db, settings, switches.get("paused_domains", []))
+    switches = await _load_kill_switches(db, request)
+    store = _SqlAlchemyIngestStore(
+        db,
+        settings,
+        switches.get("paused_domains", []),
+        event_bus=getattr(request.app.state, "event_bus", default_event_bus),
+    )
     res = await handle_ingest(req, IngestPolicy(hmac_secret=settings.ingest_hmac_secret), store)
     return JSONResponse(
         status_code=res.status_code,
@@ -1039,8 +1157,7 @@ async def _create_alias_record(
                     EmailAlias.user_id == user.id,
                     EmailAlias.kind == "temporary",
                     EmailAlias.status == "active",
-                    (EmailAlias.expires_at.is_(None))
-                    | (EmailAlias.expires_at > datetime.now(UTC)),
+                    (EmailAlias.expires_at.is_(None)) | (EmailAlias.expires_at > datetime.now(UTC)),
                 )
             )
         ).scalar_one()
@@ -1169,12 +1286,14 @@ async def create_alias(
     settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    cached = _idempotency_lookup(
-        request, user_id=principal.user.id, route="POST:/aliases",
-        key=idempotency_key, payload=payload,
+    cached = await _idempotency_lookup(
+        db,
+        user_id=principal.user.id,
+        route="POST:/aliases",
+        key=idempotency_key,
+        payload=payload,
     )
     if cached is not None:
-        _apply_rate_limit_headers(response)
         return cached
 
     domain = (payload.domain or _get_primary_domain(settings)).strip().lower()
@@ -1197,14 +1316,23 @@ async def create_alias(
         target_type="email_alias",
         target_id=str(alias.id),
     )
-    await db.commit()
     result = _serialize_alias(alias)
-    _idempotency_store_result(
-        request, user_id=principal.user.id, route="POST:/aliases",
-        key=idempotency_key, payload=payload, result=result,
+    await _idempotency_store_result(
+        db,
+        user_id=principal.user.id,
+        route="POST:/aliases",
+        key=idempotency_key,
+        payload=payload,
+        result=result,
     )
-    _apply_rate_limit_headers(response)
-    return result
+    replay = await _commit_or_replay(
+        db,
+        user_id=principal.user.id,
+        route="POST:/aliases",
+        key=idempotency_key,
+        payload=payload,
+    )
+    return replay if replay is not None else result
 
 
 @api_v1_router.get("/aliases")
@@ -1242,10 +1370,7 @@ async def list_aliases(
     )
     has_more = len(rows) > limit
     page = rows[:limit]
-    next_cursor = (
-        f"{page[-1].created_at.isoformat()}|{page[-1].id}" if has_more and page else None
-    )
-    _apply_rate_limit_headers(response)
+    next_cursor = f"{page[-1].created_at.isoformat()}|{page[-1].id}" if has_more and page else None
     return {"items": [_serialize_alias(r) for r in page], "next_cursor": next_cursor}
 
 
@@ -1268,7 +1393,6 @@ async def get_alias(
     ).scalar_one_or_none()
     if alias is None:
         raise not_found_error("Alias not found.")
-    _apply_rate_limit_headers(response)
     return _serialize_alias(alias)
 
 
@@ -1310,7 +1434,6 @@ async def update_alias(
     if payload.notes is not None:
         alias.notes = payload.notes
     await db.commit()
-    _apply_rate_limit_headers(response)
     return _serialize_alias(alias)
 
 
@@ -1342,7 +1465,6 @@ async def delete_alias(
         target_id=str(alias.id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"deleted": True, "tombstoned": True}
 
 
@@ -1391,7 +1513,6 @@ async def burn_alias(
         target_id=str(alias.id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"burned": True, "tombstoned": payload.tombstone, "replacement": replacement}
 
 
@@ -1425,9 +1546,7 @@ async def create_sender_rule(
             status=400, title="Invalid Match Field", detail="Unsupported match field."
         )
     if not payload.match_pattern.strip():
-        raise ProblemError(
-            status=400, title="Invalid Pattern", detail="Pattern must not be blank."
-        )
+        raise ProblemError(status=400, title="Invalid Pattern", detail="Pattern must not be blank.")
     if payload.action not in {"allow", "block", "archive", "spam", "notify", "webhook"}:
         raise ProblemError(status=400, title="Invalid Action", detail="Unsupported rule action.")
     rule = SenderRule(
@@ -1441,7 +1560,6 @@ async def create_sender_rule(
     )
     db.add(rule)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {
         "id": str(rule.id),
         "alias_id": str(rule.alias_id),
@@ -1479,7 +1597,6 @@ async def list_sender_rules(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {
         "items": [
             {
@@ -1519,7 +1636,6 @@ async def delete_sender_rule(
         raise not_found_error("Rule not found.")
     await db.delete(rule)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"deleted": True}
 
 
@@ -1548,9 +1664,7 @@ async def list_messages(
     if alias_id:
         stmt = stmt.where(EmailMessageMetadata.alias_id == _parse_uuid(alias_id, label="Alias"))
     if q:
-        escaped = (
-            q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        )
+        escaped = q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         needle = f"%{escaped}%"
         stmt = stmt.where(
             func.lower(EmailMessageMetadata.subject_preview).like(needle, escape="\\")
@@ -1588,10 +1702,7 @@ async def list_messages(
     )
     has_more = len(rows) > limit
     page = rows[:limit]
-    next_cursor = (
-        f"{page[-1].received_at.isoformat()}|{page[-1].id}" if has_more and page else None
-    )
-    _apply_rate_limit_headers(response)
+    next_cursor = f"{page[-1].received_at.isoformat()}|{page[-1].id}" if has_more and page else None
     return {"items": [_serialize_message_meta(r) for r in page], "next_cursor": next_cursor}
 
 
@@ -1651,7 +1762,6 @@ async def get_message(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {
         **_serialize_message_meta(meta),
         "text_plain": body_obj.get("text_plain", ""),
@@ -1710,7 +1820,6 @@ async def update_message(
             raise ProblemError(status=400, title="Invalid Folder", detail="Unsupported folder.")
         meta.folder = payload.folder
     await db.commit()
-    _apply_rate_limit_headers(response)
     return _serialize_message_meta(meta)
 
 
@@ -1749,7 +1858,6 @@ async def delete_message(
         )
     await db.delete(meta)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"deleted": True}
 
 
@@ -1827,7 +1935,6 @@ async def get_message_otp(
     ).scalar_one_or_none()
     if meta is None:
         raise not_found_error("Message not found.")
-    _apply_rate_limit_headers(response)
     return await _load_otp_payload(db, meta=meta, settings=settings)
 
 
@@ -1897,7 +2004,6 @@ async def list_otps(
                 "_untrusted_data_notice": UNTRUSTED_NOTICE,
             }
         )
-    _apply_rate_limit_headers(response)
     return {"items": items}
 
 
@@ -1906,8 +2012,13 @@ async def download_attachment(
     message_id: str,
     attachment_id: str,
     principal: Principal = Depends(require_scope("messages:read")),
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> Response:
+    """Download an attachment body: always octet-stream + attachment
+    disposition (hostile input, Rule 6 — never inline-rendered, whatever
+    the sender claimed the type was). Legacy/over-cap rows without a
+    stored body stay an honest 501, never a fake empty 200."""
     mid = _parse_uuid(message_id, label="Message")
     aid = _parse_uuid(attachment_id, label="Attachment")
     att = (
@@ -1921,13 +2032,57 @@ async def download_attachment(
     ).scalar_one_or_none()
     if att is None:
         raise not_found_error("Attachment not found.")
-    # Attachment bodies are not persisted yet (metadata only). Returning
-    # a 200 with an empty file would silently corrupt user downloads.
-    raise ProblemError(
-        status=501,
-        title="Attachment Content Unavailable",
-        detail="Attachment content storage is not enabled; only metadata is retained.",
-        error_type="https://mailforge.dev/problems/attachment-content-unavailable",
+    if att.content_ciphertext is None or att.content_nonce is None:
+        raise ProblemError(
+            status=501,
+            title="Attachment Content Unavailable",
+            detail="Attachment body was not stored (legacy row or over the size cap).",
+            error_type="https://mailforge.dev/problems/attachment-content-unavailable",
+        )
+    meta = (
+        await db.execute(
+            select(EmailMessageMetadata).where(
+                EmailMessageMetadata.id == mid,
+                EmailMessageMetadata.user_id == principal.user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if meta is None:
+        raise not_found_error("Attachment not found.")
+    mailbox = (
+        await db.execute(
+            select(Mailbox).where(
+                Mailbox.id == meta.mailbox_id, Mailbox.user_id == principal.user.id
+            )
+        )
+    ).scalar_one_or_none()
+    if mailbox is None:
+        raise not_found_error("Attachment not found.")
+    dek = _unwrap_mailbox_dek(mailbox, settings)
+    content = decrypt_bytes(
+        dek,
+        EncryptedPayload(
+            ciphertext=att.content_ciphertext,
+            nonce=att.content_nonce,
+            key_version=att.content_key_version,
+        ),
+        build_attachment_aad(str(principal.user.id), str(mid), str(aid)),
+    )
+    if hashlib.sha256(content).hexdigest() != att.sha256_hex:
+        raise ProblemError(
+            status=500,
+            title="Attachment Integrity Check Failed",
+            detail="Stored attachment failed its integrity check.",
+        )
+    safe_filename = att.filename_sanitized.replace('"', "").replace("\\", "")[:255] or "attachment"
+    return Response(
+        content=content,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
@@ -1946,18 +2101,20 @@ async def create_temp_inbox(
     settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    if _get_kill_switches(request).get("temp_inboxes_paused"):
+    if (await _load_kill_switches(db, request)).get("temp_inboxes_paused"):
         raise ProblemError(
             status=503,
             title="Temporarily Paused",
             detail="Temporary inbox creation is currently paused.",
         )
-    cached = _idempotency_lookup(
-        request, user_id=principal.user.id, route="POST:/temporary-inboxes",
-        key=idempotency_key, payload=payload,
+    cached = await _idempotency_lookup(
+        db,
+        user_id=principal.user.id,
+        route="POST:/temporary-inboxes",
+        key=idempotency_key,
+        payload=payload,
     )
     if cached is not None:
-        _apply_rate_limit_headers(response)
         return cached
 
     domain = _get_temp_domain(settings)
@@ -1971,14 +2128,23 @@ async def create_temp_inbox(
         ttl_seconds=payload.ttl_seconds,
         notes=payload.notes,
     )
-    await db.commit()
     result = _serialize_alias(alias)
-    _idempotency_store_result(
-        request, user_id=principal.user.id, route="POST:/temporary-inboxes",
-        key=idempotency_key, payload=payload, result=result,
+    await _idempotency_store_result(
+        db,
+        user_id=principal.user.id,
+        route="POST:/temporary-inboxes",
+        key=idempotency_key,
+        payload=payload,
+        result=result,
     )
-    _apply_rate_limit_headers(response)
-    return result
+    replay = await _commit_or_replay(
+        db,
+        user_id=principal.user.id,
+        route="POST:/temporary-inboxes",
+        key=idempotency_key,
+        payload=payload,
+    )
+    return replay if replay is not None else result
 
 
 @api_v1_router.get("/temporary-inboxes")
@@ -1995,8 +2161,7 @@ async def list_temp_inboxes(
                     EmailAlias.user_id == principal.user.id,
                     EmailAlias.kind == "temporary",
                     EmailAlias.status == "active",
-                    (EmailAlias.expires_at.is_(None))
-                    | (EmailAlias.expires_at > datetime.now(UTC)),
+                    (EmailAlias.expires_at.is_(None)) | (EmailAlias.expires_at > datetime.now(UTC)),
                 )
                 .order_by(EmailAlias.created_at.desc())
             )
@@ -2004,7 +2169,6 @@ async def list_temp_inboxes(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {"items": [_serialize_alias(r) for r in rows]}
 
 
@@ -2042,7 +2206,6 @@ async def list_temp_inbox_messages(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {"items": [_serialize_message_meta(r) for r in rows]}
 
 
@@ -2095,20 +2258,17 @@ async def wait_temp_inbox(
 
         if wait_for == "message":
             if msgs:
-                _apply_rate_limit_headers(response)
                 return _serialize_message_meta(msgs[0])
         else:
             for meta in msgs:
                 otp = await _load_otp_payload(db, meta=meta, settings=settings)
                 if otp["detected"] and otp["status"] in {"confirmed", "possible"}:
-                    _apply_rate_limit_headers(response)
                     return otp
 
         if datetime.now(UTC) >= deadline:
             break
         await asyncio.sleep(0.25)
 
-    _apply_rate_limit_headers(response)
     return {
         "detected": False,
         "code": None,
@@ -2141,7 +2301,6 @@ async def delete_temp_inbox(
         raise not_found_error("Temporary inbox not found.")
     await _tombstone_alias(db, inbox, "deleted")
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"deleted": True, "tombstoned": True}
 
 
@@ -2173,9 +2332,7 @@ async def create_webhook(
     except SSRFBlockedError as exc:
         raise ProblemError(status=400, title="SSRF Blocked", detail=str(exc)) from exc
 
-    events = _validate_webhook_events(
-        [e for e in payload.events if e != OTP_WEBHOOK_OPT_IN_EVENT]
-    )
+    events = _validate_webhook_events([e for e in payload.events if e != OTP_WEBHOOK_OPT_IN_EVENT])
     if payload.include_otp:
         events.append(OTP_WEBHOOK_OPT_IN_EVENT)
 
@@ -2196,7 +2353,6 @@ async def create_webhook(
     )
     db.add(hook)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {**_serialize_webhook(hook), "signing_secret": signing_secret}
 
 
@@ -2211,7 +2367,6 @@ async def list_webhooks(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {"items": [_serialize_webhook(r) for r in rows]}
 
 
@@ -2262,7 +2417,6 @@ async def update_webhook(
             base_events.append(OTP_WEBHOOK_OPT_IN_EVENT)
         hook.events_json = base_events
     await db.commit()
-    _apply_rate_limit_headers(response)
     return _serialize_webhook(hook)
 
 
@@ -2283,7 +2437,6 @@ async def delete_webhook(
         raise not_found_error("Webhook not found.")
     await db.delete(hook)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"deleted": True}
 
 
@@ -2316,7 +2469,6 @@ async def rotate_webhook_secret(
     hook.signing_secret_ciphertext = ct
     hook.signing_secret_nonce = nonce
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"id": str(hook.id), "signing_secret": new_primary, "rotation_overlap_active": True}
 
 
@@ -2349,7 +2501,6 @@ async def list_webhook_deliveries(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {
         "items": [
             {
@@ -2396,7 +2547,6 @@ async def redeliver_webhook(
     delivery.attempts = 0
     delivery.next_retry_at = datetime.now(UTC)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"queued": True, "delivery_id": str(delivery.id)}
 
 
@@ -2438,7 +2588,6 @@ async def create_api_key(
         target_id=str(key.id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {
         "id": str(key.id),
         "name": key.name,
@@ -2466,7 +2615,6 @@ async def list_api_keys(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {
         "items": [
             {
@@ -2500,7 +2648,6 @@ async def revoke_api_key(
         raise not_found_error("API key not found.")
     key.revoked_at = datetime.now(UTC)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"revoked": True}
 
 
@@ -2544,7 +2691,6 @@ async def get_usage(
             )
         )
     ).scalar_one()
-    _apply_rate_limit_headers(response)
     return {
         "aliases_used": int(aliases_used),
         "aliases_limit": int(sub.alias_limit if sub else settings.max_aliases_per_user),
@@ -2557,20 +2703,116 @@ async def get_usage(
     }
 
 
-@api_v1_router.get("/events")
-async def sse_events(
-    once: bool = Query(default=False),
-    _principal: Principal = Depends(require_scope("messages:read")),
-) -> StreamingResponse:
-    async def _stream() -> AsyncIterator[str]:
+def _format_sse_event(event: dict[str, Any]) -> str:
+    return (
+        f"id: {event['id']}\n"
+        f"event: {event['type']}\n"
+        f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
+    )
+
+
+async def _sse_event_stream(
+    *,
+    user_id: UUID,
+    session_factory: Any,
+    event_bus: Any,
+    heartbeat_seconds: float,
+    poll_seconds: float,
+    once: bool = False,
+    max_events: int | None = None,
+) -> AsyncIterator[str]:
+    """Tenant SSE stream: in-process pub/sub + outbox DB-poll fallback.
+
+    Emits ``message.received`` / ``otp.detected`` (IDs only, never codes)
+    for this tenant only, with heartbeat comments. Polling covers events
+    ingested by other processes and any dropped queue items; event IDs
+    dedupe the two paths.
+    """
+    queue = event_bus.subscribe(user_id)
+    try:
         yield 'event: connected\ndata: {"status":"ok"}\n\n'
         if once:
             return
-        await asyncio.sleep(15)
-        yield ": heartbeat\n\n"
+        seen: set[str] = set()
+        cursor = datetime.now(UTC)
+        last_yield = _time.monotonic()
+        emitted = 0
+        while True:
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=poll_seconds)
+                events = [event]
+            except TimeoutError:
+                events = []
+                async with session_factory() as poll_db:
+                    await set_tenant_context(poll_db, user_id)
+                    rows = (
+                        (
+                            await poll_db.execute(
+                                select(OutboxEvent)
+                                .where(
+                                    OutboxEvent.user_id == user_id,
+                                    OutboxEvent.created_at >= cursor,
+                                )
+                                .order_by(OutboxEvent.created_at.asc())
+                                .limit(50)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for row in rows:
+                        payload = row.payload_json or {}
+                        events.append(
+                            build_tenant_event(
+                                event_id=str(row.id),
+                                event_type=row.event_type,
+                                message_id=payload.get("message_id"),
+                                alias_id=payload.get("alias_id"),
+                                created_at=row.created_at.isoformat() if row.created_at else None,
+                            )
+                        )
+                        row_created = _ensure_utc(row.created_at)
+                        if row_created is not None and row_created > cursor:
+                            cursor = row_created
+            for event in events:
+                event_id = str(event.get("id", ""))
+                if not event_id or event_id in seen:
+                    continue
+                seen.add(event_id)
+                if len(seen) > 1000:
+                    seen = {event_id}
+                yield _format_sse_event(event)
+                last_yield = _time.monotonic()
+                emitted += 1
+                if max_events is not None and emitted >= max_events:
+                    return
+            if _time.monotonic() - last_yield >= heartbeat_seconds:
+                yield ": heartbeat\n\n"
+                last_yield = _time.monotonic()
+    finally:
+        event_bus.unsubscribe(user_id, queue)
 
+
+@api_v1_router.get("/events")
+async def sse_events(
+    request: Request,
+    once: bool = Query(default=False),
+    principal: Principal = Depends(require_scope("messages:read")),
+    settings: Settings = Depends(get_app_settings),
+    db: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    # Release the auth session's connection for the stream's lifetime;
+    # the generator opens short-lived sessions only to poll.
+    await db.close()
     return StreamingResponse(
-        _stream(),
+        _sse_event_stream(
+            user_id=principal.user.id,
+            session_factory=request.app.state.session_factory,
+            event_bus=getattr(request.app.state, "event_bus", default_event_bus),
+            heartbeat_seconds=settings.sse_heartbeat_seconds,
+            poll_seconds=settings.sse_poll_seconds,
+            once=once,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -2599,7 +2841,6 @@ async def export_account(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {
         "user": {"id": str(principal.user.id), "email": principal.user.email_normalized},
         "aliases": [_serialize_alias(a) for a in aliases],
@@ -2608,12 +2849,30 @@ async def export_account(
     }
 
 
+class DeleteAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    password: str = Field(..., min_length=1, max_length=128)
+
+
 @api_v1_router.delete("/account")
 async def delete_account(
+    payload: DeleteAccountRequest,
+    request: Request,
     response: Response,
     principal: Principal = Depends(require_session_principal),
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
+    # Password re-auth: a stolen/left-open session alone must not be able
+    # to destroy the account. (Dashboard must send {password} in the body.)
+    if not verify_password(principal.user.password_hash, payload.password):
+        raise ProblemError(
+            status=403,
+            title="Password Confirmation Required",
+            detail="Current password is incorrect.",
+            error_type="https://mailforge.dev/problems/password-confirmation-failed",
+        )
     # Permanently tombstone every alias before deleting the user account (Rule 4).
     aliases = (
         (await db.execute(select(EmailAlias).where(EmailAlias.user_id == principal.user.id)))
@@ -2634,8 +2893,16 @@ async def delete_account(
         .values(revoked_at=now)
     )
     principal.user.is_active = False
+    await record_audit_log(
+        db,
+        user_id=principal.user.id,
+        action="account.delete",
+        target_type="user",
+        target_id=str(principal.user.id),
+    )
     await db.commit()
-    _apply_rate_limit_headers(response)
+    response.delete_cookie(settings.session_cookie_name, domain=settings.cookie_domain, path="/")
+    response.delete_cookie(settings.csrf_cookie_name, domain=settings.cookie_domain, path="/")
     return {"deleted": True, "tombstoned_aliases": len(aliases)}
 
 
@@ -2655,7 +2922,6 @@ async def submit_abuse_report(
     )
     db.add(report)
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"id": str(report.id), "status": report.status}
 
 
@@ -2681,7 +2947,7 @@ async def admin_overview(
         "aliases_count": int(aliases_count),
         "tombstones_count": int(tombstones_count),
         "open_abuse_reports": int(open_reports),
-        "kill_switches": _get_kill_switches(request),
+        "kill_switches": await _load_kill_switches(db, request),
     }
 
 
@@ -2689,8 +2955,9 @@ async def admin_overview(
 async def get_kill_switches(
     request: Request,
     _admin: Principal = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    return _get_kill_switches(request)
+    return await _load_kill_switches(db, request)
 
 
 @api_v1_router.post("/admin/kill-switches")
@@ -2700,7 +2967,7 @@ async def update_kill_switches(
     admin: Principal = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    switches = _get_kill_switches(request)
+    switches = await _load_kill_switches(db, request)
     if payload.signups_paused is not None:
         switches["signups_paused"] = payload.signups_paused
     if payload.temp_inboxes_paused is not None:
@@ -2709,6 +2976,7 @@ async def update_kill_switches(
         switches["paused_domains"] = [
             d.strip().lower() for d in payload.paused_domains if d.strip()
         ]
+    await _save_kill_switches(db, switches, request)
     await record_audit_log(
         db,
         user_id=admin.user.id,
@@ -2865,48 +3133,6 @@ class CreateDomainRequest(BaseModel):
     domain: str = Field(..., min_length=4, max_length=253)
 
 
-async def _consume_recovery_code(db: AsyncSession, user_id: UUID, raw_code: str) -> bool:
-    rows = (
-        (
-            await db.execute(
-                select(MfaRecoveryCode).where(
-                    MfaRecoveryCode.user_id == user_id,
-                    MfaRecoveryCode.used_at.is_(None),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for row in rows:
-        if verify_recovery_code_hash(row.code_hash, raw_code):
-            # Atomic claim so concurrent use of one code succeeds once.
-            claimed = await db.execute(
-                update(MfaRecoveryCode)
-                .where(MfaRecoveryCode.id == row.id, MfaRecoveryCode.used_at.is_(None))
-                .values(used_at=datetime.now(UTC))
-            )
-            return bool(claimed.rowcount)
-    return False
-
-
-async def _claim_totp_step(db: AsyncSession, cred: MfaCredential, accepted_step: int) -> bool:
-    """Atomically advance last_used_step; False means the code was replayed."""
-    claimed = await db.execute(
-        update(MfaCredential)
-        .where(
-            MfaCredential.id == cred.id,
-            (MfaCredential.last_used_step.is_(None))
-            | (MfaCredential.last_used_step < accepted_step),
-        )
-        .values(last_used_step=accepted_step)
-    )
-    if claimed.rowcount:
-        cred.last_used_step = accepted_step
-        return True
-    return False
-
-
 async def _replace_recovery_codes(db: AsyncSession, user_id: UUID) -> list[str]:
     existing = (
         (await db.execute(select(MfaRecoveryCode).where(MfaRecoveryCode.user_id == user_id)))
@@ -2954,7 +3180,6 @@ async def mfa_status(
             )
         )
     ).scalar_one()
-    _apply_rate_limit_headers(response)
     return {
         "totp_enabled": totp is not None,
         "passkeys_count": int(passkeys_count),
@@ -3035,7 +3260,6 @@ async def mfa_totp_setup(
         target_id=str(cred_id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {
         "id": str(cred_id),
         "secret": secret_b32,
@@ -3105,7 +3329,6 @@ async def mfa_totp_verify(
         target_id=str(cred.id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     result: dict[str, Any] = {"verified": True, "totp_enabled": True}
     if recovery_codes is not None:
         result["recovery_codes"] = recovery_codes
@@ -3147,7 +3370,7 @@ async def mfa_totp_disable(
         check = verify_totp_code(secret_b32, payload.code, last_used_step=cred.last_used_step)
         if check.valid and check.accepted_step is not None:
             authorized = await _claim_totp_step(db, cred, check.accepted_step)
-    elif payload.recovery_code:
+    if not authorized and payload.recovery_code:
         authorized = await _consume_recovery_code(db, principal.user.id, payload.recovery_code)
 
     if not authorized:
@@ -3178,7 +3401,6 @@ async def mfa_totp_disable(
         target_id=str(principal.user.id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"totp_enabled": False}
 
 
@@ -3231,7 +3453,6 @@ async def mfa_regenerate_recovery_codes(
         target_id=str(principal.user.id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"recovery_codes": new_codes}
 
 
@@ -3240,10 +3461,21 @@ async def mfa_regenerate_recovery_codes(
 # ---------------------------------------------------------------------------
 
 
-def _serialize_domain(dom: Domain, ver: DomainVerification | None) -> dict[str, Any]:
+def _serialize_domain(
+    dom: Domain, ver: DomainVerification | None, settings: Settings | None = None
+) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     if ver is not None:
-        specs = build_expected_dns_records(dom.name, ver.expected_value)
+        specs = build_expected_dns_records(
+            dom.name,
+            ver.expected_value,
+            mx_host=(
+                settings.domain_mx_host
+                if settings and settings.domain_mx_host
+                else "mail.mailforge.example"
+            ),
+            dkim_selector=settings.domain_dkim_selector if settings else "mailforge",
+        )
         records = [
             {
                 "record_type": s.record_type,
@@ -3328,8 +3560,7 @@ async def create_custom_domain(
         target_id=str(dom.id),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
-    return _serialize_domain(dom, ver)
+    return _serialize_domain(dom, ver, settings)
 
 
 @api_v1_router.get("/domains")
@@ -3364,7 +3595,6 @@ async def list_custom_domains(
             .all()
         )
         ver_map = {v.domain_id: v for v in vers}
-    _apply_rate_limit_headers(response)
     return {"items": [_serialize_domain(d, ver_map.get(d.id)) for d in rows]}
 
 
@@ -3374,6 +3604,7 @@ async def verify_custom_domain(
     request: Request,
     response: Response,
     principal: Principal = Depends(require_scope("aliases:write")),
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     did = _parse_uuid(domain_id, label="Domain")
@@ -3399,10 +3630,36 @@ async def verify_custom_domain(
     if ver is None:
         raise not_found_error("Domain verification record not found.")
 
-    resolver = getattr(request.app.state, "dns_resolver", None)
-    check = await asyncio.to_thread(
-        verify_domain_dns, dom.name, ver.expected_value, resolver=resolver
-    )
+    # Default: dnspython async resolver (no event-loop blocking, real
+    # TXT/MX/SPF/DKIM/DMARC answers). Tests may inject a sync
+    # ``dns_resolver`` or async ``dns_resolver_async`` on app.state.
+    async_resolver = getattr(request.app.state, "dns_resolver_async", None)
+    sync_resolver = getattr(request.app.state, "dns_resolver", None)
+    if async_resolver is not None:
+        check = await verify_domain_dns_async(
+            dom.name,
+            ver.expected_value,
+            resolver=async_resolver,
+            expected_mx_host=settings.domain_mx_host,
+            dkim_selector=settings.domain_dkim_selector,
+        )
+    elif sync_resolver is not None:
+        check = await asyncio.to_thread(
+            verify_domain_dns,
+            dom.name,
+            ver.expected_value,
+            resolver=sync_resolver,
+            expected_mx_host=settings.domain_mx_host,
+            dkim_selector=settings.domain_dkim_selector,
+        )
+    else:
+        check = await verify_domain_dns_async(
+            dom.name,
+            ver.expected_value,
+            expected_mx_host=settings.domain_mx_host,
+            dkim_selector=settings.domain_dkim_selector,
+            nameservers=settings.dns_nameservers,
+        )
     now = datetime.now(UTC)
     ver.last_checked_at = now
     if check.verified:
@@ -3410,9 +3667,8 @@ async def verify_custom_domain(
         ver.status = "verified"
         dom.status = "verified"
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {
-        **_serialize_domain(dom, ver),
+        **_serialize_domain(dom, ver, settings),
         "verification": {
             "verified": check.verified,
             "txt_verified": check.txt_verified,
@@ -3430,6 +3686,7 @@ async def delete_custom_domain(
     domain_id: str,
     response: Response,
     principal: Principal = Depends(require_scope("aliases:write")),
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     did = _parse_uuid(domain_id, label="Domain")
@@ -3453,7 +3710,6 @@ async def delete_custom_domain(
         target_id=str(did),
     )
     await db.commit()
-    _apply_rate_limit_headers(response)
     return {"deleted": True}
 
 
@@ -3477,6 +3733,7 @@ async def create_push_subscription(
     request: Request,
     response: Response,
     principal: Principal = Depends(require_session_principal),
+    settings: Settings = Depends(get_app_settings),
     db: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     if principal.auth_kind != "session":
@@ -3500,35 +3757,50 @@ async def create_push_subscription(
 
     existing = (
         await db.execute(
-            select(PushSubscription).where(PushSubscription.endpoint == payload.endpoint.strip())
+            select(PushSubscription).where(
+                PushSubscription.endpoint == payload.endpoint.strip(),
+                PushSubscription.user_id == principal.user.id,
+            )
         )
     ).scalar_one_or_none()
+    mailbox = await _get_or_create_default_mailbox(db, principal.user.id, settings)
+    dek = _unwrap_mailbox_dek(mailbox, settings)
     if existing is not None:
-        if existing.user_id != principal.user.id:
-            raise ProblemError(
-                status=409,
-                title="Subscription conflict",
-                detail="This push endpoint is already registered.",
-            )
-        existing.p256dh = payload.p256dh.strip()
-        existing.auth_secret = payload.auth_secret.strip()
-        existing.include_otp = payload.include_otp
-        existing.enabled = True
-        existing.last_error_status = None
         sub = existing
+        sub.p256dh = payload.p256dh.strip()
+        sub.include_otp = payload.include_otp
+        sub.enabled = True
+        sub.last_error_status = None
     else:
         sub = PushSubscription(
+            id=uuid7(),
             user_id=principal.user.id,
             endpoint=payload.endpoint.strip(),
             p256dh=payload.p256dh.strip(),
-            auth_secret=payload.auth_secret.strip(),
+            auth_secret="",
             include_otp=payload.include_otp,
             enabled=True,
         )
         db.add(sub)
-    await db.commit()
+    # Auth secret is stored AES-256-GCM-encrypted with the mailbox DEK;
+    # the legacy plaintext column stays empty for new/updated rows.
+    enc_auth = encrypt_text(dek, payload.auth_secret.strip(), build_push_auth_aad(str(sub.id)))
+    sub.auth_secret = ""
+    sub.auth_secret_ciphertext = enc_auth.ciphertext
+    sub.auth_secret_nonce = enc_auth.nonce
+    sub.auth_secret_key_version = enc_auth.key_version
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        # Endpoint already registered to another tenant (invisible under
+        # tenant RLS, so the unique constraint is the arbiter).
+        await db.rollback()
+        raise ProblemError(
+            status=409,
+            title="Subscription conflict",
+            detail="This push endpoint is already registered.",
+        ) from exc
     await db.refresh(sub)
-    _apply_rate_limit_headers(response)
     return {
         "id": str(sub.id),
         "endpoint": sub.endpoint,
@@ -3555,7 +3827,6 @@ async def list_push_subscriptions(
         .scalars()
         .all()
     )
-    _apply_rate_limit_headers(response)
     return {
         "items": [
             {
@@ -3591,5 +3862,110 @@ async def delete_push_subscription(
         raise not_found_error("Push subscription not found.")
     await db.delete(sub)
     await db.commit()
-    _apply_rate_limit_headers(response)
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# Telegram alert subscriptions (opt-in, receive-only; dispatch in tasks.py)
+# ---------------------------------------------------------------------------
+
+
+class CreateTelegramSubscriptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chat_id: str = Field(min_length=1, max_length=64, pattern=r"^-?\d+$")
+    include_otp: bool = False
+
+
+@api_v1_router.post("/telegram/subscriptions", status_code=201)
+async def create_telegram_subscription(
+    payload: CreateTelegramSubscriptionRequest,
+    response: Response,
+    principal: Principal = Depends(require_session_principal),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    existing = (
+        await db.execute(
+            select(TelegramSubscription).where(
+                TelegramSubscription.user_id == principal.user.id,
+                TelegramSubscription.chat_id == payload.chat_id.strip(),
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        existing.include_otp = payload.include_otp
+        existing.enabled = True
+        existing.last_error_status = None
+        sub = existing
+    else:
+        sub = TelegramSubscription(
+            user_id=principal.user.id,
+            chat_id=payload.chat_id.strip(),
+            include_otp=payload.include_otp,
+            enabled=True,
+        )
+        db.add(sub)
+    await db.commit()
+    await db.refresh(sub)
+    return {
+        "id": str(sub.id),
+        "chat_id": sub.chat_id,
+        "include_otp": sub.include_otp,
+        "enabled": sub.enabled,
+        "created_at": sub.created_at.isoformat(),
+    }
+
+
+@api_v1_router.get("/telegram/subscriptions")
+async def list_telegram_subscriptions(
+    response: Response,
+    principal: Principal = Depends(require_session_principal),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    rows = (
+        (
+            await db.execute(
+                select(TelegramSubscription)
+                .where(TelegramSubscription.user_id == principal.user.id)
+                .order_by(TelegramSubscription.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "id": str(s.id),
+                "chat_id": s.chat_id,
+                "include_otp": s.include_otp,
+                "enabled": s.enabled,
+                "last_error_status": s.last_error_status,
+                "created_at": s.created_at.isoformat(),
+            }
+            for s in rows
+        ]
+    }
+
+
+@api_v1_router.delete("/telegram/subscriptions/{subscription_id}")
+async def delete_telegram_subscription(
+    subscription_id: str,
+    response: Response,
+    principal: Principal = Depends(require_session_principal),
+    db: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    sid = _parse_uuid(subscription_id, label="Telegram subscription")
+    sub = (
+        await db.execute(
+            select(TelegramSubscription).where(
+                TelegramSubscription.id == sid,
+                TelegramSubscription.user_id == principal.user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if sub is None:
+        raise not_found_error("Telegram subscription not found.")
+    await db.delete(sub)
+    await db.commit()
     return {"deleted": True}

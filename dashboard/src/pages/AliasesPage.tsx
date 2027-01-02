@@ -27,17 +27,21 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
   const [loadError, setLoadError] = useState(false)
   const [rulesLoading, setRulesLoading] = useState(false)
   const closeRulesRef = useRef<HTMLButtonElement>(null)
+  const loadSeq = useRef(0)
+  const [creating, setCreating] = useState(false)
 
   const load = async () => {
+    const seq = ++loadSeq.current
     setLoading(true)
     setLoadError(false)
     try {
       const res = await mailforgeApi.listAliases({ kind: 'permanent', q: search.trim() || undefined })
+      if (seq !== loadSeq.current) return
       setAliases(res.items)
     } catch {
-      setLoadError(true)
+      if (seq === loadSeq.current) setLoadError(true)
     } finally {
-      setLoading(false)
+      if (seq === loadSeq.current) setLoading(false)
     }
   }
 
@@ -65,11 +69,15 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
   }, [rulesAlias?.id])
 
   useEffect(() => {
-    void load()
+    const id = setTimeout(() => void load(), search ? 300 : 0)
+    return () => clearTimeout(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, refreshTick])
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault()
+    if (creating) return
+    setCreating(true)
     try {
       const created = await mailforgeApi.createAlias({
         local_part: mode === 'custom' ? localPart.trim() : undefined,
@@ -81,6 +89,8 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
       await load()
     } catch (err) {
       onToast('error', 'Failed to create alias', err instanceof Error ? err.message : undefined)
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -188,7 +198,7 @@ export function AliasesPage({ t, refreshTick, onToast }: AliasesPageProps) {
           />
         </div>
         <div className="md:col-span-2">
-          <button type="submit" className="mf-btn-primary w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium">
+          <button type="submit" disabled={creating} className="mf-btn-primary w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium disabled:opacity-60">
             <Plus className="h-4 w-4" /> {t('createAliasBtn')}
           </button>
         </div>

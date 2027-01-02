@@ -68,20 +68,42 @@ export async function subscribeToWebPush(
     throw new Error('Notification permission was not granted.')
   }
   const registration = await navigator.serviceWorker.register(swPath, { scope: '/' })
-  const existing = await registration.pushManager.getSubscription()
+  const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey)
+  let existing = await registration.pushManager.getSubscription()
+  if (existing && !applicationServerKeyMatches(existing, applicationServerKey)) {
+    // VAPID key rotated: the old subscription can never receive pushes
+    // signed with the new key; replace it instead of silently reusing it.
+    await existing.unsubscribe()
+    existing = null
+  }
   const subscription =
     existing ??
     (await registration.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+      applicationServerKey,
     }))
   return serializePushSubscription(subscription)
 }
 
-export async function unsubscribeFromWebPush(swPath = '/sw.js'): Promise<boolean> {
+export async function unsubscribeFromWebPush(): Promise<boolean> {
   if (!isPushSupported()) return false
-  const registration = await navigator.serviceWorker.getRegistration(swPath)
+  // getRegistration() takes a scope URL, not the script path; passing
+  // '/sw.js' never matched the '/' registration, so the browser-side
+  // subscription was never actually removed.
+  const registration = await navigator.serviceWorker.getRegistration()
   const subscription = await registration?.pushManager.getSubscription()
   if (!subscription) return false
   return subscription.unsubscribe()
+}
+
+/** True when an existing subscription was created with this VAPID key. */
+export function applicationServerKeyMatches(
+  subscription: Pick<PushSubscription, 'options'>,
+  applicationServerKey: Uint8Array,
+): boolean {
+  const existing = subscription.options?.applicationServerKey
+  if (!existing) return false
+  const bytes = new Uint8Array(existing)
+  if (bytes.length !== applicationServerKey.length) return false
+  return bytes.every((byte, i) => byte === applicationServerKey[i])
 }

@@ -55,6 +55,8 @@ type Bindings = {
     JWT_SECRET: string
     BLACK_LIST: string | undefined
     ENABLE_AUTO_REPLY: string | boolean | undefined
+    // Default true (history transfers with the name); false wipes inbox history on transferAddress.
+    TRANSFER_ADDRESS_KEEP_HISTORY?: string | boolean | undefined
     ENABLE_WEB_PUSH?: string | boolean
     VAPID_PUBLIC_KEY?: string
     VAPID_PRIVATE_KEY?: string

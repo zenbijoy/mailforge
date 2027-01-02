@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, ArrowLeft, Check, Copy, Download, EyeOff, KeyRound, ShieldCheck } from 'lucide-react'
-import { mailforgeApi } from '../lib/api'
+import { ApiError, mailforgeApi } from '../lib/api'
 import { formatBytes, formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import { sanitizeEmailHtml } from '../lib/sanitize'
@@ -37,6 +37,7 @@ export function MessageDetailPage({
   const [allowRemoteImages, setAllowRemoteImages] = useState(false)
   const [showText, setShowText] = useState(false)
   const [copiedOtp, setCopiedOtp] = useState(false)
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
 
   useEffect(() => {
     // Privacy Shield setting (Settings page) controls the default; the
@@ -87,6 +88,21 @@ export function MessageDetailPage({
       setTimeout(() => setCopiedOtp(false), 2000)
     } catch {
       onToast('error', 'Clipboard copy failed')
+    }
+  }
+
+  const handleDownload = async (att: { id: string; download_url: string; filename: string }) => {
+    setDownloadingId(att.id)
+    try {
+      await mailforgeApi.downloadAttachment(att)
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 501 || err.status === 404)) {
+        onToast('error', t('attachmentUnavailable'))
+      } else {
+        onToast('error', t('loadFailed'), err instanceof Error ? err.message : undefined)
+      }
+    } finally {
+      setDownloadingId(null)
     }
   }
 
@@ -253,14 +269,15 @@ export function MessageDetailPage({
                       {formatBytes(att.size_bytes)}{att.sha256 ? ` · SHA-256: ${att.sha256.slice(0, 16)}…` : ''}
                     </p>
                   </div>
-                  <a
-                    href={att.download_url}
-                    download={att.filename}
-                    rel="noopener noreferrer"
-                    className="mf-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium"
+                  <button
+                    type="button"
+                    disabled={downloadingId === att.id}
+                    onClick={() => void handleDownload(att)}
+                    aria-label={`${t('download')} ${att.filename}`}
+                    className="mf-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium disabled:opacity-60"
                   >
-                    <Download className="h-3.5 w-3.5" /> Download
-                  </a>
+                    <Download className="h-3.5 w-3.5" /> {t('download')}
+                  </button>
                 </li>
               ))}
             </ul>

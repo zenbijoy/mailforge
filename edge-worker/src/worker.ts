@@ -50,7 +50,7 @@ interface PendingRow {
     sender: string;
     body_sha256: string;
     size_bytes: number;
-    raw_eml: Uint8Array | ArrayBuffer;
+    raw_eml?: Uint8Array | ArrayBuffer;
     attempts: number;
     next_retry_at: number;
     status: PendingStatus;
@@ -97,8 +97,9 @@ export const isValidEnvelopeAddress = (value: string, allowEmpty = false): boole
     const local = value.slice(0, atIndex);
     const domain = value.slice(atIndex + 1);
     return ENVELOPE_LOCAL_RE.test(local)
+        && !local.startsWith(".") && !local.endsWith(".") && !local.includes("..")
         && ENVELOPE_DOMAIN_RE.test(domain)
-        && !domain.includes("..");
+        && !domain.includes("..") && !domain.includes("-.") && !domain.includes(".-");
 };
 
 export const computeBackoffSeconds = (attempts: number): number => {
@@ -138,8 +139,28 @@ const toUint8Array = (raw: Uint8Array | ArrayBuffer): Uint8Array => {
     return raw instanceof Uint8Array ? raw : new Uint8Array(raw);
 };
 
-const buildIngestUrl = (baseUrl: string): string => {
-    return `${baseUrl.replace(/\/+$/, "")}/internal/v1/ingest`;
+/**
+ * Validate CORE_INGEST_URL. Mail bodies and the HMAC signature must never
+ * travel over plaintext HTTP to a public host, and credentials/query/
+ * fragment in the configured URL would corrupt the ingest path (the old
+ * string concatenation appended /internal/v1/ingest after a query string).
+ * Plain HTTP is allowed only for loopback development endpoints.
+ * Returns null for any invalid configuration (caller buffers + alerts).
+ */
+export const buildIngestUrl = (baseUrl: string | undefined): string | null => {
+    if (!baseUrl || typeof baseUrl !== "string") return null;
+    let url: URL;
+    try {
+        url = new URL(baseUrl.trim());
+    } catch {
+        return null;
+    }
+    if (url.username || url.password || url.search || url.hash) return null;
+    const host = url.hostname.toLowerCase();
+    const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
+    const prefix = url.pathname.replace(/\/+$/, "");
+    return `${url.origin}${prefix}/internal/v1/ingest`;
 };
 
 const setAlert = async (db: D1DatabaseLike, key: string, value: string, nowSec: number): Promise<void> => {
@@ -203,7 +224,22 @@ const bufferInbound = async (
         nowSec,
         nowSec,
     ).run();
-    return result.success;
+    if (!result.success) {
+        // Never report "buffered" for mail we did not store: throwing makes
+        // the sending MTA temp-fail and retry instead of us silently
+        // accepting and losing the only copy.
+        throw new Error("PENDING_DB buffer write failed");
+    }
+    return true;
+};
+
+/** Alerts are observability, never a reason to lose or strand mail. */
+const setAlertBestEffort = async (db: D1DatabaseLike, nowSec: number): Promise<void> => {
+    try {
+        await setAlert(db, HMAC_ALERT_KEY, "invalid_or_stale_signature", nowSec);
+    } catch {
+        // Buffering/retry proceeds without the alert row.
+    }
 };
 
 const postToCoreIngest = async ({
@@ -234,6 +270,10 @@ const postToCoreIngest = async ({
         if (!env.INGEST_HMAC_SECRET) {
             return { ok: false, status: 401, errorCode: "CONFIG_MISSING_SECRET", bodySha256: digest };
         }
+        const ingestUrl = buildIngestUrl(env.CORE_INGEST_URL);
+        if (!ingestUrl) {
+            return { ok: false, status: 401, errorCode: "CONFIG_INVALID_URL", bodySha256: digest };
+        }
         const signed = await signIngestRequest({
             secret: env.INGEST_HMAC_SECRET,
             timestamp: nowSec,
@@ -242,7 +282,7 @@ const postToCoreIngest = async ({
             body,
             bodySha256: digest,
         });
-        const res = await fetchImpl(buildIngestUrl(env.CORE_INGEST_URL), {
+        const res = await fetchImpl(ingestUrl, {
             method: "POST",
             headers: buildIngestHeaders({
                 recipient,
@@ -256,6 +296,8 @@ const postToCoreIngest = async ({
             // GET and a final 200 would be misread as "stored/duplicate".
             redirect: "manual",
         });
+        // Free the connection; the ingest response body is never needed.
+        await res.body?.cancel().catch(() => undefined);
         if (res.status === 200 || res.status === 202) {
             return { ok: true, status: res.status, bodySha256: digest };
         }
@@ -273,12 +315,15 @@ const postToCoreIngest = async ({
     }
 };
 
+// Only permanent failures are SMTP-rejected. 429 (rate limit) and 507
+// (mailbox quota) are transient: rejecting them permanently bounces mail
+// that would deliver minutes later, so they are buffered and retried
+// like 5xx until the attempt cap dead-letters them.
 const REJECT_REASONS: Record<number, string> = {
     404: "Recipient address does not exist",
     413: "Message exceeds size limit",
-    429: "Recipient rate limit exceeded",
-    507: "Recipient mailbox quota exceeded",
 };
+const TRANSIENT_STATUSES = new Set([429, 507]);
 
 export const handleEmail = async (
     message: EmailMessageLike,
@@ -333,7 +378,6 @@ export const handleEmail = async (
     }
 
     if (outcome.status === 401) {
-        await setAlert(env.PENDING_DB, HMAC_ALERT_KEY, "invalid_or_stale_signature", nowSec);
         await bufferInbound(env.PENDING_DB, {
             recipient,
             sender,
@@ -344,6 +388,7 @@ export const handleEmail = async (
             nowSec,
             retryDelaySec: 300,
         });
+        await setAlertBestEffort(env.PENDING_DB, nowSec);
         return { action: "buffered", status: 401, errorCode: outcome.errorCode };
     }
 
@@ -356,7 +401,7 @@ export const handleEmail = async (
         status: "pending",
         errorCode: outcome.errorCode,
         nowSec,
-        retryDelaySec: 60,
+        retryDelaySec: outcome.status !== null && TRANSIENT_STATUSES.has(outcome.status) ? 300 : 60,
     });
     return { action: "buffered", status: outcome.status ?? undefined, errorCode: outcome.errorCode };
 };
@@ -373,12 +418,15 @@ export const handleScheduled = async (
     // Lease claimed rows past one ingest timeout so an overlapping cron
     // invocation (batch x timeout can exceed the 1-minute interval) does
     // not deliver/count the same row twice.
-    const leaseUntil = nowSec + Math.ceil(timeoutMs / 1000) + 60;
+    const nowFn = deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
 
     // auth_error rows MUST be retried too: they carry a next_retry_at, and
     // excluding them stranded buffered mail forever after a secret fix.
     const { results } = await env.PENDING_DB.prepare(
-        `SELECT id, idempotency_key, recipient, sender, body_sha256, size_bytes, raw_eml, attempts, next_retry_at, status, error_code `
+        // Metadata only: selecting raw_eml for a whole batch loads up to
+        // batchSize x 1.9 MB into memory at once. Bodies are fetched one
+        // at a time after the row is claimed.
+        `SELECT id, idempotency_key, recipient, sender, body_sha256, size_bytes, attempts, next_retry_at, status, error_code `
         + `FROM pending_inbound `
         + `WHERE status IN ('pending', 'retrying', 'auth_error') AND next_retry_at <= ? `
         + `ORDER BY next_retry_at, id LIMIT ?`
@@ -396,22 +444,31 @@ export const handleScheduled = async (
         // Per-row isolation: one poison row (bad blob, DB error) must not
         // abort the batch and block every row behind it every minute.
         try {
+            // Fresh clock per row: signing every row with the batch start
+            // time makes later rows exceed Core's 300 s timestamp skew
+            // (batch x timeout), 401ing good mail until it dead-letters.
+            const rowNowSec = nowFn();
+            const leaseUntil = rowNowSec + Math.ceil(timeoutMs / 1000) + 60;
             const claim = await env.PENDING_DB.prepare(
                 `UPDATE pending_inbound SET next_retry_at = ?, updated_at = ? `
                 + `WHERE id = ? AND status IN ('pending', 'retrying', 'auth_error') AND next_retry_at <= ?`
-            ).bind(leaseUntil, nowSec, row.id, nowSec).run();
+            ).bind(leaseUntil, rowNowSec, row.id, rowNowSec).run();
             if ((claim.meta?.changes ?? 0) !== 1) {
                 continue; // another sweeper claimed it
             }
             stats.processed += 1;
-            const body = toUint8Array(row.raw_eml);
+            const bodyRow = await env.PENDING_DB.prepare(
+                `SELECT raw_eml FROM pending_inbound WHERE id = ?`
+            ).bind(row.id).first<{ raw_eml: Uint8Array | ArrayBuffer }>();
+            if (!bodyRow) continue; // deleted concurrently; nothing to deliver
+            const body = toUint8Array(bodyRow.raw_eml);
             const outcome = await postToCoreIngest({
                 env,
                 recipient: row.recipient,
                 sender: row.sender,
                 body,
                 bodySha256: row.body_sha256,
-                nowSec,
+                nowSec: rowNowSec,
                 fetchImpl,
             });
 
@@ -432,22 +489,22 @@ export const handleScheduled = async (
             if (outcome.status !== null && outcome.status in REJECT_REASONS) {
                 await env.PENDING_DB.prepare(
                     `UPDATE pending_inbound SET attempts = ?, status = 'dead_letter', error_code = ?, updated_at = ? WHERE id = ?`
-                ).bind(nextAttempts, outcome.errorCode, nowSec, row.id).run();
+                ).bind(nextAttempts, outcome.errorCode, rowNowSec, row.id).run();
                 stats.deadLettered += 1;
                 continue;
             }
 
             if (outcome.status === 401) {
-                await setAlert(env.PENDING_DB, HMAC_ALERT_KEY, "invalid_or_stale_signature", nowSec);
+                await setAlertBestEffort(env.PENDING_DB, rowNowSec);
                 if (nextAttempts >= maxAttempts) {
                     await env.PENDING_DB.prepare(
                         `UPDATE pending_inbound SET attempts = ?, status = 'dead_letter', error_code = ?, updated_at = ? WHERE id = ?`
-                    ).bind(nextAttempts, outcome.errorCode, nowSec, row.id).run();
+                    ).bind(nextAttempts, outcome.errorCode, rowNowSec, row.id).run();
                     stats.deadLettered += 1;
                 } else {
                     await env.PENDING_DB.prepare(
                         `UPDATE pending_inbound SET attempts = ?, status = 'auth_error', error_code = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`
-                    ).bind(nextAttempts, outcome.errorCode, nowSec + computeBackoffSeconds(nextAttempts), nowSec, row.id).run();
+                    ).bind(nextAttempts, outcome.errorCode, rowNowSec + computeBackoffSeconds(nextAttempts), rowNowSec, row.id).run();
                     stats.authErrors += 1;
                 }
                 continue;
@@ -456,14 +513,14 @@ export const handleScheduled = async (
             if (nextAttempts >= maxAttempts) {
                 await env.PENDING_DB.prepare(
                     `UPDATE pending_inbound SET attempts = ?, status = 'dead_letter', error_code = ?, updated_at = ? WHERE id = ?`
-                ).bind(nextAttempts, outcome.errorCode, nowSec, row.id).run();
+                ).bind(nextAttempts, outcome.errorCode, rowNowSec, row.id).run();
                 stats.deadLettered += 1;
                 continue;
             }
 
             await env.PENDING_DB.prepare(
                 `UPDATE pending_inbound SET attempts = ?, status = 'retrying', error_code = ?, next_retry_at = ?, updated_at = ? WHERE id = ?`
-            ).bind(nextAttempts, outcome.errorCode, nowSec + computeBackoffSeconds(nextAttempts), nowSec, row.id).run();
+            ).bind(nextAttempts, outcome.errorCode, rowNowSec + computeBackoffSeconds(nextAttempts), rowNowSec, row.id).run();
             stats.retried += 1;
         } catch {
             // Row keeps its lease; it becomes due again after leaseUntil.
@@ -505,7 +562,7 @@ export const handleFetch = async (request: Request, env: EdgeWorkerEnv): Promise
             }),
             {
                 status: 200,
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
             },
         );
     }

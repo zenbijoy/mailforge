@@ -89,6 +89,10 @@ interface RawProblem {
   instance?: string
   code?: string
   errors?: unknown
+  mfa_required?: unknown
+  requires_mfa?: unknown
+  challenge_token?: unknown
+  mfa_challenge_token?: unknown
 }
 
 export async function parseProblemResponse(response: Response): Promise<ProblemDetails> {
@@ -121,6 +125,13 @@ export async function parseProblemResponse(response: Response): Promise<ProblemD
         instance: body.instance,
         code: body.code,
         errors: fieldErrors.length > 0 ? fieldErrors : undefined,
+        mfa_required: body.mfa_required === true || body.requires_mfa === true,
+        challenge_token:
+          typeof body.challenge_token === 'string'
+            ? body.challenge_token
+            : typeof body.mfa_challenge_token === 'string'
+              ? body.mfa_challenge_token
+              : undefined,
       }
     } catch {
       // Fallback below
@@ -401,6 +412,85 @@ function pageOf<T>(raw: unknown, map: (item: Raw) => T): CursorPage<T> {
   return { items: itemsOf(raw).map(map), next_cursor: nextCursor, has_more: nextCursor !== null }
 }
 
+/**
+ * Validate a UserMe-shaped payload before treating the user as signed in.
+ * A 200 with an unexpected shape (e.g. an MFA challenge or a {message}
+ * body) must never produce a broken authenticated shell.
+ */
+export function normalizeUser(raw: unknown): UserSessionInfo | null {
+  const r = asRecord(raw)
+  if (typeof r.id !== 'string' || !r.id || typeof r.email !== 'string' || !r.email) {
+    return null
+  }
+  return {
+    id: r.id,
+    email: r.email,
+    display_name: typeof r.display_name === 'string' ? r.display_name : null,
+    is_admin: r.is_admin === true,
+    is_verified: r.is_verified === true,
+    locale: r.locale === 'bn' ? 'bn' : 'en',
+    created_at: str(r.created_at),
+  }
+}
+
+export type LoginResult =
+  | { kind: 'session'; user: UserSessionInfo }
+  | { kind: 'mfa'; challengeToken: string | null }
+
+/** Detect an MFA challenge in a 200 body or a problem+json error. */
+export function mfaChallengeFrom(raw: unknown): { challengeToken: string | null } | null {
+  const r = asRecord(raw)
+  const problem = asRecord(r.problem)
+  const flagged =
+    r.mfa_required === true ||
+    r.requires_mfa === true ||
+    problem.mfa_required === true ||
+    (typeof r.code === 'string' && /mfa|totp|two.factor/i.test(r.code)) ||
+    (typeof problem.code === 'string' && /mfa|totp|two.factor/i.test(problem.code)) ||
+    (typeof r.type === 'string' && /mfa|totp|two-factor/i.test(r.type)) ||
+    (typeof problem.type === 'string' && /mfa|totp|two-factor/i.test(problem.type))
+  if (!flagged) return null
+  const token =
+    (typeof r.challenge_token === 'string' && r.challenge_token) ||
+    (typeof r.mfa_challenge_token === 'string' && r.mfa_challenge_token) ||
+    (typeof problem.challenge_token === 'string' && problem.challenge_token) ||
+    null
+  return { challengeToken: token }
+}
+
+/** Strip path separators/control chars from a sender-controlled filename. */
+export function sanitizeDownloadFilename(name: string): string {
+  const cleaned = name
+    .replace(/[\\/:*?"<>|]/g, '_')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 200)
+  return cleaned || 'attachment'
+}
+
+export function filenameFromContentDisposition(header: string | null): string | null {
+  if (!header) return null
+  const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(header)
+  if (utf8) {
+    try {
+      return sanitizeDownloadFilename(decodeURIComponent(utf8[1]))
+    } catch {
+      return sanitizeDownloadFilename(utf8[1])
+    }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(header)
+  return plain ? sanitizeDownloadFilename(plain[1]) : null
+}
+
+function isRouteOrShapeError(err: unknown): boolean {
+  // Only fall through to the next contract variant when the route/field
+  // shape was rejected — never on an auth failure (wrong code), which
+  // would burn MFA attempts and could lock the account.
+  return err instanceof ApiError && [404, 405, 422, 501].includes(err.status)
+}
+
 export interface CreatedWebhook extends WebhookItem {
   /** Shown exactly once at creation; Core never returns it again. */
   signing_secret: string
@@ -409,22 +499,126 @@ export interface CreatedWebhook extends WebhookItem {
 export const mailforgeApi = {
   // Auth. Register returns only {message} (verification email); no session
   // is issued until the address is verified and the user signs in.
-  me: () => apiFetch<UserSessionInfo>('/auth/me'),
-  login: (email: string, password: string) =>
-    apiFetch<UserSessionInfo>('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password }),
-    }),
+  me: async (): Promise<UserSessionInfo> => {
+    const user = normalizeUser(await apiFetch<unknown>('/auth/me'))
+    if (!user) {
+      throw new ApiError({ title: 'Unauthorized', status: 401, detail: 'Invalid session response.' })
+    }
+    return user
+  },
+  /**
+   * Password step of login. Core may answer with a session (UserMe), or —
+   * when TOTP MFA is enabled — an MFA challenge, signalled either as a 200
+   * {mfa_required:true, challenge_token?} body or as a 401/403 problem+json
+   * with code/type naming MFA. Both are feature-detected; see
+   * completeMfaLogin for the second step.
+   */
+  login: async (email: string, password: string): Promise<LoginResult> => {
+    let raw: unknown
+    try {
+      raw = await apiFetch<unknown>('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      })
+    } catch (err) {
+      const challenge = mfaChallengeFrom(err)
+      if (challenge) return { kind: 'mfa', challengeToken: challenge.challengeToken }
+      throw err
+    }
+    const challenge = mfaChallengeFrom(raw)
+    if (challenge) return { kind: 'mfa', challengeToken: challenge.challengeToken }
+    const user = normalizeUser(raw)
+    if (!user) {
+      throw new ApiError({
+        title: 'Login failed',
+        status: 502,
+        detail: 'Unexpected login response from server.',
+      })
+    }
+    return { kind: 'session', user }
+  },
+  /**
+   * Second MFA step. Contract variants are tried in order, falling through
+   * ONLY on route/field-shape rejections (404/405/422/501), never on a
+   * wrong-code auth failure:
+   *  1. POST /auth/login/mfa {challenge_token, code|recovery_code}
+   *  2. POST /auth/login {email, password, mfa_code|totp_code|code}
+   * A 6-digit code is TOTP; anything else is treated as a recovery code.
+   */
+  completeMfaLogin: async (input: {
+    email: string
+    password: string
+    code: string
+    challengeToken?: string | null
+  }): Promise<UserSessionInfo> => {
+    const code = input.code.trim()
+    const isTotp = /^\d{6}$/.test(code)
+    const attempts: Array<{ path: string; body: Record<string, string> }> = []
+    if (input.challengeToken) {
+      attempts.push({
+        path: '/auth/login/mfa',
+        body: isTotp
+          ? { challenge_token: input.challengeToken, code }
+          : { challenge_token: input.challengeToken, recovery_code: code },
+      })
+      attempts.push({
+        path: '/auth/login/mfa',
+        body: { challenge_token: input.challengeToken, code },
+      })
+    }
+    const loginFields = isTotp ? ['mfa_code', 'totp_code', 'code'] : ['recovery_code', 'mfa_code']
+    for (const field of loginFields) {
+      attempts.push({
+        path: '/auth/login',
+        body: { email: input.email, password: input.password, [field]: code },
+      })
+    }
+    let lastError: unknown = null
+    for (const attempt of attempts) {
+      try {
+        const raw = await apiFetch<unknown>(attempt.path, {
+          method: 'POST',
+          body: JSON.stringify(attempt.body),
+        })
+        const user = normalizeUser(raw)
+        if (user) return user
+        if (mfaChallengeFrom(raw)) {
+          throw new ApiError({
+            title: 'MFA verification failed',
+            status: 401,
+            detail: 'The verification code was not accepted.',
+          })
+        }
+        throw new ApiError({
+          title: 'Login failed',
+          status: 502,
+          detail: 'Unexpected login response from server.',
+        })
+      } catch (err) {
+        lastError = err
+        if (!isRouteOrShapeError(err)) throw err
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new ApiError({ title: 'MFA verification failed', status: 501 })
+  },
   register: (payload: {
     email: string
     password: string
     display_name?: string | null
     invite_code?: string | null
-  }) =>
-    apiFetch<{ message: string }>('/auth/register', {
+  }) => {
+    // Omit empty optional fields entirely: a present-but-empty invite code
+    // may be validated (and rejected) by Core, an absent one is optional.
+    const body: Record<string, string> = { email: payload.email, password: payload.password }
+    if (payload.display_name?.trim()) body.display_name = payload.display_name.trim()
+    if (payload.invite_code?.trim()) body.invite_code = payload.invite_code.trim()
+    return apiFetch<{ message: string }>('/auth/register', {
       method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+      body: JSON.stringify(body),
+    })
+  },
   verifyEmail: (token: string) =>
     apiFetch<{ message: string }>('/auth/verify-email', {
       method: 'POST',
@@ -756,9 +950,71 @@ export const mailforgeApi = {
     apiFetch<void>(`/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Account export/delete (UI preferences persist locally in localStorage).
-  // Core DELETE /account takes no body; do not transmit the password.
   exportAccountData: () => apiFetch<Record<string, unknown>>('/account/export', { method: 'POST' }),
-  deleteAccount: () => apiFetch<void>('/account', { method: 'DELETE' }),
+  /**
+   * Password re-authenticated account deletion. Sends the password as
+   * {password} on DELETE /account (older Core ignores the body; newer Core
+   * verifies it). Falls through only on route/field-shape rejections:
+   * {current_password} variant, then POST /account/delete. A wrong-password
+   * 401/403 is surfaced immediately, never retried.
+   */
+  deleteAccount: async (password: string): Promise<void> => {
+    const attempts: Array<{ path: string; method: string; body: Record<string, string> }> = [
+      { path: '/account', method: 'DELETE', body: { password } },
+      { path: '/account', method: 'DELETE', body: { current_password: password } },
+      { path: '/account/delete', method: 'POST', body: { password } },
+    ]
+    let lastError: unknown = null
+    for (const attempt of attempts) {
+      try {
+        await apiFetch<void>(attempt.path, {
+          method: attempt.method,
+          body: JSON.stringify(attempt.body),
+        })
+        return
+      } catch (err) {
+        lastError = err
+        if (!isRouteOrShapeError(err)) throw err
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new ApiError({ title: 'Deletion failed', status: 501 })
+  },
+
+  /**
+   * Download an attachment as a file (never rendered inline). Fetched with
+   * credentials so a 501/404 (content storage not enabled yet) surfaces as
+   * an in-page error instead of navigating the tab to a JSON error page.
+   */
+  downloadAttachment: async (attachment: {
+    download_url: string
+    filename: string
+  }): Promise<void> => {
+    const response = await fetch(attachment.download_url, {
+      credentials: 'include',
+      headers: { Accept: 'application/octet-stream, application/problem+json' },
+    })
+    if (!response.ok) {
+      const problem = await parseProblemResponse(response)
+      if (response.status === 401) unauthorizedHandler?.()
+      throw new ApiError(problem)
+    }
+    const blob = await response.blob()
+    const filename =
+      filenameFromContentDisposition(response.headers.get('content-disposition')) ||
+      sanitizeDownloadFilename(attachment.filename)
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    anchor.rel = 'noopener'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    // Revoking synchronously can cancel the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  },
 
   // MFA (TOTP + recovery codes)
   getMfaStatus: async (): Promise<{
@@ -876,6 +1132,10 @@ export const mailforgeApi = {
       apiFetch<unknown>('/admin/audit-logs'),
     ])
     if (overview.status === 'rejected') throw overview.reason
+    const partialErrors: string[] = []
+    if (users.status === 'rejected') partialErrors.push('users')
+    if (abuse.status === 'rejected') partialErrors.push('abuse-reports')
+    if (audit.status === 'rejected') partialErrors.push('audit-logs')
     const o = asRecord(overview.value)
     const ks = asRecord(o.kill_switches)
     return {
@@ -923,6 +1183,7 @@ export const mailforgeApi = {
               created_at: str(l.created_at),
             }))
           : [],
+      partial_errors: partialErrors,
     }
   },
   updateKillSwitches: async (payload: {
@@ -953,6 +1214,34 @@ export const mailforgeApi = {
 
 export type SseStatus = 'connecting' | 'connected' | 'disconnected'
 
+/** Exponential reconnect delay (ms), capped; attempt 0 = first retry. */
+export function sseReconnectDelay(attempt: number): number {
+  return Math.min(30_000, 1_000 * 2 ** Math.max(0, attempt))
+}
+
+export const SSE_MAX_RECONNECT_ATTEMPTS = 10
+
+const SSE_EVENT_TYPES = [
+  'connected',
+  'heartbeat',
+  'ping',
+  'message.received',
+  'message.created',
+  'message.updated',
+  'otp.detected',
+  'alias.created',
+  'alias.updated',
+  'alias.burned',
+  'temp_inbox.expired',
+  'quota.warning',
+  'quota.updated',
+]
+
+/** Events that carry no data change and must not trigger page refetches. */
+export function isSseKeepalive(eventType: string): boolean {
+  return eventType === 'connected' || eventType === 'heartbeat' || eventType === 'ping'
+}
+
 export function useMailForgeEvents(
   enabled: boolean,
   onEvent: (eventType: string, payload: unknown) => void,
@@ -966,16 +1255,13 @@ export function useMailForgeEvents(
       setStatus('disconnected')
       return
     }
-    setStatus('connecting')
-    const source = new EventSource(`${getApiBaseUrl()}/events`, { withCredentials: true })
-
-    source.onopen = () => setStatus('connected')
-    source.onerror = () => {
-      // EventSource auto-reconnects; only report fully closed as offline.
-      setStatus(source.readyState === EventSource.CLOSED ? 'disconnected' : 'connecting')
-    }
+    let closed = false
+    let source: EventSource | null = null
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let attempt = 0
 
     const handleMessage = (event: MessageEvent) => {
+      attempt = 0
       try {
         handlerRef.current(event.type, JSON.parse(event.data))
       } catch {
@@ -983,16 +1269,46 @@ export function useMailForgeEvents(
       }
     }
 
-    const types = ['connected', 'message.received', 'otp.detected', 'alias.updated', 'quota.warning']
-    for (const type of types) {
-      source.addEventListener(type, handleMessage)
+    const connect = () => {
+      if (closed) return
+      setStatus('connecting')
+      source = new EventSource(`${getApiBaseUrl()}/events`, { withCredentials: true })
+      source.onopen = () => {
+        attempt = 0
+        setStatus('connected')
+      }
+      source.onerror = () => {
+        // Take over reconnection from EventSource's fixed ~3s retry: a
+        // missing/501 /events endpoint (or a stream that ends after one
+        // heartbeat) must not hammer the API forever. Back off
+        // exponentially and give up after a bounded number of failures;
+        // pages still work via manual refresh.
+        source?.close()
+        source = null
+        if (closed) return
+        if (attempt >= SSE_MAX_RECONNECT_ATTEMPTS) {
+          setStatus('disconnected')
+          return
+        }
+        setStatus('connecting')
+        timer = setTimeout(connect, sseReconnectDelay(attempt))
+        attempt += 1
+      }
+      for (const type of SSE_EVENT_TYPES) {
+        source.addEventListener(type, handleMessage)
+      }
     }
 
+    connect()
     return () => {
-      for (const type of types) {
-        source.removeEventListener(type, handleMessage)
+      closed = true
+      if (timer) clearTimeout(timer)
+      if (source) {
+        for (const type of SSE_EVENT_TYPES) {
+          source.removeEventListener(type, handleMessage)
+        }
+        source.close()
       }
-      source.close()
     }
   }, [enabled])
 

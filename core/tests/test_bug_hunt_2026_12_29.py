@@ -280,9 +280,7 @@ async def test_sender_rule_allow_and_archive_folders(env):
     await _register(client, "rules@external.example")
     csrf = await _verify_and_login(app, client, "rules@external.example")
     alias = (
-        await client.post(
-            "/api/v1/aliases", json={"local_part": "ruletest"}, headers=_csrf(csrf)
-        )
+        await client.post("/api/v1/aliases", json={"local_part": "ruletest"}, headers=_csrf(csrf))
     ).json()
     for pattern, action in [("good.example", "allow"), ("news.example", "archive")]:
         r = await client.post(
@@ -375,9 +373,7 @@ async def test_api_key_must_expire_and_have_scopes(env):
         headers=_csrf(csrf),
     )
     assert r.status_code == 422
-    r = await client.post(
-        "/api/v1/api-keys", json={"name": "k", "scopes": []}, headers=_csrf(csrf)
-    )
+    r = await client.post("/api/v1/api-keys", json={"name": "k", "scopes": []}, headers=_csrf(csrf))
     assert r.status_code == 422
 
 
@@ -401,7 +397,9 @@ async def test_delete_message_frees_storage(env):
         await client.post("/api/v1/aliases", json={"local_part": "storebox"}, headers=_csrf(csrf))
     ).json()
     raw, headers = _signed_ingest(alias["address"], "a@sender.example", "hi", "x" * 500)
-    assert (await client.post("/internal/v1/ingest", content=raw, headers=headers)).status_code == 202
+    assert (
+        await client.post("/internal/v1/ingest", content=raw, headers=headers)
+    ).status_code == 202
     usage1 = (await client.get("/api/v1/usage")).json()
     assert usage1["storage_used_bytes"] > 0
     msg_id = (await client.get("/api/v1/messages")).json()["items"][0]["id"]

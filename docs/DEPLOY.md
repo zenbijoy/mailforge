@@ -55,15 +55,15 @@ chmod 600 .env
    ```bash
    docker compose up -d postgres redis
    ```
-2. Run Alembic migrations as the owner role (creates all 23 tables + `mailforge_app` role + `FORCE ROW LEVEL SECURITY` on all 19 tenant tables):
+2. Run Alembic migrations as the owner role (creates all 29 tables + `mailforge_login`/`mailforge_app`/`mailforge_system` roles + `FORCE ROW LEVEL SECURITY` on all tenant tables, ADR-012):
    ```bash
    docker compose run --rm -e MF_DATABASE_URL="$MF_MIGRATION_DATABASE_URL" api \
      alembic -c alembic.ini upgrade head
    ```
-3. Set the password for the non-owner runtime role `mailforge_app` (verify `NOBYPASSRLS`):
+3. Set the password for the runtime login role `mailforge_login` (verify `NOBYPASSRLS`, `NOINHERIT`) and point `MF_DATABASE_URL` at it:
    ```bash
    docker compose exec postgres psql -U "$POSTGRES_ADMIN_USER" -d "${POSTGRES_DB:-mailforge}" -c \
-     "ALTER ROLE mailforge_app LOGIN PASSWORD '<MAILFORGE_APP_DB_PASSWORD>';"
+     "ALTER ROLE mailforge_login LOGIN PASSWORD '<MAILFORGE_LOGIN_DB_PASSWORD>';"
    ```
 4. Build and start the full stack:
    ```bash

@@ -109,3 +109,9 @@ async def test_mcp_quotes_inbox_id(monkeypatch: pytest.MonkeyPatch) -> None:
     server = create_server(transport=httpx.MockTransport(handler))
     await server.call_tool("wait_for_code", {"inbox_id": "../../aliases", "timeout": 1})
     assert seen[0].startswith("/api/v1/temporary-inboxes/..%2F..%2Faliases/wait")
+
+
+def test_sanitizer_caps_and_strips_c1_and_tags() -> None:
+    cleaned = sanitize_untrusted_text("a\x85b\u061cc\U000e0041d" + "x" * 5000)
+    assert "\x85" not in cleaned and "\u061c" not in cleaned
+    assert len(cleaned) <= 500

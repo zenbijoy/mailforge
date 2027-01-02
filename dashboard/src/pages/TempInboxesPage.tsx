@@ -28,6 +28,7 @@ export function TempInboxesPage({ t, refreshTick, onToast }: TempInboxesPageProp
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [waitingId, setWaitingId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState(false)
+  const [creating, setCreating] = useState(false)
 
   const load = async () => {
     setLoading(true)
@@ -52,12 +53,16 @@ export function TempInboxesPage({ t, refreshTick, onToast }: TempInboxesPageProp
   }, [])
 
   const handleCreate = async () => {
+    if (creating) return
+    setCreating(true)
     try {
       const inbox = await mailforgeApi.createTempInbox(ttl)
       onToast('success', 'Temp inbox created', inbox.address)
       await load()
     } catch (err) {
       onToast('error', 'Failed to create temp inbox', err instanceof Error ? err.message : undefined)
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -119,8 +124,9 @@ export function TempInboxesPage({ t, refreshTick, onToast }: TempInboxesPageProp
           </select>
           <button
             type="button"
+            disabled={creating}
             onClick={handleCreate}
-            className="mf-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium"
+            className="mf-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium disabled:opacity-60"
           >
             <Plus className="h-4 w-4" /> {t('tempCreateBtn')}
           </button>

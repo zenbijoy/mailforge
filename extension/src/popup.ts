@@ -4,6 +4,7 @@ import {
   createTempInbox24h,
   extractSafeHostname,
   originPatternForBaseUrl,
+  sanitizeRecentList,
   validateApiKey,
   validateBaseUrl,
   type CreatedAliasRecord,
@@ -65,14 +66,16 @@ async function ensureHostPermission(baseUrl: string): Promise<boolean> {
 
 async function getRecent(): Promise<CreatedAliasRecord[]> {
   const stored = await chrome.storage.local.get(STORAGE_RECENT_KEY)
-  const list = stored[STORAGE_RECENT_KEY]
-  if (!Array.isArray(list)) return []
-  return list.filter(
-    (item): item is CreatedAliasRecord =>
-      Boolean(item) &&
-      typeof (item as CreatedAliasRecord).address === 'string' &&
-      typeof (item as CreatedAliasRecord).id === 'string',
-  )
+  return sanitizeRecentList(stored[STORAGE_RECENT_KEY])
+}
+
+// Reuse one idempotency key per create kind until it succeeds: if a
+// request times out after the server processed it, the user's retry must
+// not mint a second alias.
+const pendingIdempotencyKeys: Partial<Record<'permanent' | 'temporary', string>> = {}
+function pendingKey(kind: 'permanent' | 'temporary'): string {
+  pendingIdempotencyKeys[kind] ??= crypto.randomUUID()
+  return pendingIdempotencyKeys[kind]
 }
 
 async function pushRecent(record: CreatedAliasRecord) {
@@ -172,10 +175,12 @@ async function handleCreate(kind: 'permanent' | 'temporary') {
   setStatus('', kind === 'temporary' ? 'Creating temp inbox…' : 'Creating alias…')
   try {
     const hostname = await getActiveTabHostname()
+    const idempotencyKey = pendingKey(kind)
     const record =
       kind === 'temporary'
-        ? await createTempInbox24h({ config, hostname })
-        : await createRandomAlias({ config, hostname })
+        ? await createTempInbox24h({ config, hostname, idempotencyKey })
+        : await createRandomAlias({ config, hostname, idempotencyKey })
+    delete pendingIdempotencyKeys[kind]
     await pushRecent(record)
     await copyAddress(record.address)
   } catch (err) {
@@ -192,8 +197,11 @@ settingsForm.addEventListener('submit', async (event) => {
     const baseUrl = validateBaseUrl(baseUrlInput.value)
     const apiKey = validateApiKey(apiKeyInput.value)
     baseUrlInput.value = baseUrl
-    await chrome.storage.local.set({ [STORAGE_CONFIG_KEY]: { baseUrl, apiKey } })
+    // Request host permission FIRST, while the submit gesture is still
+    // active; awaiting storage first can lose transient activation
+    // (Firefox) and the permission prompt then never appears.
     const granted = await ensureHostPermission(baseUrl)
+    await chrome.storage.local.set({ [STORAGE_CONFIG_KEY]: { baseUrl, apiKey } })
     settingsPanel.open = false
     setStatus(
       granted ? 'ok' : 'error',
@@ -208,11 +216,23 @@ settingsForm.addEventListener('submit', async (event) => {
 
 btnClearSettings.addEventListener('click', () => {
   void (async () => {
-    await chrome.storage.local.remove(STORAGE_CONFIG_KEY)
+    const config = await getConfig().catch(() => null)
+    await chrome.storage.local.remove([STORAGE_CONFIG_KEY, STORAGE_RECENT_KEY])
+    if (config) {
+      // Also revoke the granted host access; removing settings alone left
+      // the extension able to reach the server origin.
+      await chrome.permissions
+        .remove({ origins: [originPatternForBaseUrl(config.baseUrl)] })
+        .catch(() => false)
+    }
     baseUrlInput.value = ''
     apiKeyInput.value = ''
+    renderRecent([])
     settingsPanel.open = true
-    setStatus('ok', 'Saved connection settings and API key removed from this browser.')
+    setStatus(
+      'ok',
+      'Saved settings, API key, recent aliases and host access removed from this browser.',
+    )
   })()
 })
 
