@@ -43,6 +43,14 @@ def build_message_aad(user_id: str, message_id: str, field: str = "body") -> byt
     return f"msg:user:{user_id}:id:{message_id}:field:{field}".encode()
 
 
+def build_attachment_aad(user_id: str, message_id: str, attachment_id: str) -> bytes:
+    return f"att:user:{user_id}:msg:{message_id}:id:{attachment_id}".encode()
+
+
+def build_push_auth_aad(subscription_id: str) -> bytes:
+    return f"push:sub:{subscription_id}:field:auth_secret".encode()
+
+
 def wrap_dek(kek: bytes, dek: bytes, user_id: str, *, key_version: int = 1) -> WrappedDek:
     _validate_key(kek, "KEK")
     _validate_key(dek, "DEK")

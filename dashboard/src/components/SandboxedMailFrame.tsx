@@ -37,7 +37,7 @@ export function SandboxedMailFrame({
   return (
     <iframe
       title={title}
-      sandbox=""
+      sandbox="allow-popups allow-popups-to-escape-sandbox"
       referrerPolicy="no-referrer"
       srcDoc={rendered?.srcDoc}
       className="w-full min-h-[420px] rounded-lg border border-[var(--mf-border)] bg-white dark:bg-[#111114]"

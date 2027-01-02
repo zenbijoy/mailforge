@@ -93,9 +93,12 @@ def test_all_23_entities_and_uuid7():
         "mfa_credentials",
         "mfa_recovery_codes",
         "push_subscriptions",
+        "system_settings",
+        "idempotency_keys",
+        "telegram_subscriptions",
     }
     assert expected_tables == set(Base.metadata.tables.keys())
-    assert len(expected_tables) == 26
+    assert len(expected_tables) == 29
 
     u1 = uuid7()
     u2 = uuid7()

@@ -18,7 +18,7 @@ import {
     DEFAULT_NAME_REGEX, generateRandomSubdomain, getAddressCreationSubdomainMatchStatus, getNameRegex,
 } from './utils/address_creation';
 import { assertNotReservedLocalPart } from './utils/reserved_names';
-import { buildTombstoneInsertSql, normalizeAddress, type TombstoneReason } from './utils/address_policy';
+import { buildTombstoneInsertSql, CANONICAL_ADDRESS_EXPR, isValidCleanupDays, normalizeAddress, randomStringFromCharset, type NormalizedAddress, type TombstoneReason } from './utils/address_policy';
 
 const MAX_RANDOM_SUBDOMAIN_ATTEMPTS = 5;
 
@@ -119,12 +119,8 @@ export function updateUserAddressesUpdatedAt(
 }
 
 export const generateRandomPassword = (): string => {
-    const charset = "abcdefghijklmnopqrstuvwxyz0123456789";
-    let password = "";
-    for (let i = 0; i < 8; i++) {
-        password += charset.charAt(Math.floor(Math.random() * charset.length));
-    }
-    return password;
+    // Address passwords are credentials: CSPRNG, never Math.random.
+    return randomStringFromCharset("abcdefghijklmnopqrstuvwxyz0123456789", 12);
 }
 
 const generatePasswordForAddress = async (
@@ -151,41 +147,55 @@ const generatePasswordForAddress = async (
 
 const insertAddressRecord = async (
     c: Context<HonoCustomType>,
-    address: string,
+    normalized: NormalizedAddress,
     sourceMeta: string | undefined | null,
     expiresAt: string | number | null,
     msgs: ReturnType<typeof i18n.getMessagesbyContext>
 ): Promise<void> => {
+    const address = normalized.fullNormalized;
     const writeExpiry = isAddressExpiryEnabled(c) && expiresAt != null;
-    if (writeExpiry) {
-        const expiry = normalizeAddressExpiresAt(expiresAt, msgs);
+    const expiry = writeExpiry ? normalizeAddressExpiresAt(expiresAt, msgs) : null;
+    // Atomic claim: the tombstone/active checks and the INSERT are one
+    // statement, so a concurrent delete (tombstone) or create of a case/
+    // +tag variant cannot slip between a SELECT check and the INSERT and
+    // resurrect or duplicate a canonical address.
+    const guard = `WHERE NOT EXISTS (SELECT 1 FROM address_tombstone WHERE address_normalized = ?) `
+        + `AND NOT EXISTS (SELECT 1 FROM address WHERE ${CANONICAL_ADDRESS_EXPR} = ?)`;
+    const guardParams = [normalized.addressNormalized, normalized.addressNormalized];
+    const attempts: { sql: string; params: (string | null)[] }[] = writeExpiry
+        ? [
+            {
+                sql: `INSERT INTO address(name, source_meta, expires_at) SELECT ?, ?, ? ${guard}`,
+                params: [address, sourceMeta ?? null, expiry, ...guardParams],
+            },
+            {
+                sql: `INSERT INTO address(name, expires_at) SELECT ?, ? ${guard}`,
+                params: [address, expiry, ...guardParams],
+            },
+        ]
+        : [
+            {
+                sql: `INSERT INTO address(name, source_meta) SELECT ?, ? ${guard}`,
+                params: [address, sourceMeta ?? null, ...guardParams],
+            },
+            {
+                sql: `INSERT INTO address(name) SELECT ? ${guard}`,
+                params: [address, ...guardParams],
+            },
+        ];
+    for (let i = 0; i < attempts.length; i++) {
         try {
-            const { success } = await c.env.DB.prepare(
-                `INSERT INTO address(name, source_meta, expires_at) VALUES(?, ?, ?)`
-            ).bind(address, sourceMeta, expiry).run();
-            if (success) return;
+            const result = await c.env.DB.prepare(attempts[i].sql).bind(...attempts[i].params).run();
+            if ((result.meta?.changes ?? 0) === 1) return;
+            if (result.success) throw new Error(msgs.AddressAlreadyExistsMsg);
+            break;
         } catch (e) {
-            if (!(e as Error).message?.includes("source_meta")) throw e;
-            const { success } = await c.env.DB.prepare(
-                `INSERT INTO address(name, expires_at) VALUES(?, ?)`
-            ).bind(address, expiry).run();
-            if (success) return;
+            const message = (e as Error).message || "";
+            // Older DBs without source_meta: fall through to the variant
+            // without that column. Everything else is a real failure.
+            if (i === 0 && message.includes("source_meta")) continue;
+            throw e;
         }
-        console.error("[insertAddressRecord] insert returned success: false:", address.slice(0, 254));
-        throw new Error(msgs.FailedCreateAddressMsg);
-    }
-
-    try {
-        const { success } = await c.env.DB.prepare(
-            `INSERT INTO address(name, source_meta) VALUES(?, ?)`
-        ).bind(address, sourceMeta).run();
-        if (success) return;
-    } catch (e) {
-        if (!(e as Error).message?.includes("source_meta")) throw e;
-        const { success } = await c.env.DB.prepare(
-            `INSERT INTO address(name) VALUES(?)`
-        ).bind(address).run();
-        if (success) return;
     }
     console.error("[insertAddressRecord] insert returned success: false:", address.slice(0, 254));
     throw new Error(msgs.FailedCreateAddressMsg);
@@ -277,7 +287,7 @@ export const newAddress = async (
         if (createAddressDefaultDomainFirst) {
             domain = normalizeDomainValue(allowDomains[0]);
         } else {
-            domain = normalizeDomainValue(allowDomains[Math.floor(Math.random() * allowDomains.length)]);
+            domain = normalizeDomainValue(allowDomains[crypto.getRandomValues(new Uint32Array(1))[0] % allowDomains.length]);
         }
     } else if (typeof domain === "string") {
         domain = normalizeDomainValue(domain);
@@ -331,7 +341,7 @@ export const newAddress = async (
                 throw new Error(msgs.AddressAlreadyExistsMsg);
             }
 
-            await insertAddressRecord(c, address, sourceMeta, expiresAt, msgs);
+            await insertAddressRecord(c, normalized, sourceMeta, expiresAt, msgs);
             await updateAddressUpdatedAt(c, address);
 
             const address_id = await c.env.DB.prepare(
@@ -355,6 +365,10 @@ export const newAddress = async (
             }
         } catch (e) {
             const message = (e as Error).message;
+            if (message === msgs.AddressAlreadyExistsMsg
+                && enableRandomSubdomain && attempt < maxAttempts - 1) {
+                continue;
+            }
             if (message === msgs.InvalidExpiresAtMsg
                 || message === msgs.AddressExpiryDisabledMsg
                 || message === msgs.AddressAlreadyExistsMsg) {
@@ -386,7 +400,7 @@ export const cleanup = async (
         return false;
     }
     const msgs = i18n.getMessagesbyContext(c);
-    if (!cleanType || (cleanType !== "expiredAddress" && (typeof cleanDays !== 'number' || cleanDays < 0 || cleanDays > 1000))) {
+    if (!cleanType || (cleanType !== "expiredAddress" && !isValidCleanupDays(cleanDays))) {
         throw new Error(msgs.InvalidCleanupConfigMsg)
     }
     let cleanupBatchSize = getIntValue(c.env.CLEANUP_BATCH_SIZE, 3000);
@@ -626,10 +640,10 @@ export const handleListQuery = async (
     if (typeof offset === "string") {
         offset = parseInt(offset);
     }
-    if (!limit || limit < 0 || limit > 100) {
+    if (!limit || !Number.isInteger(limit) || limit < 0 || limit > 100) {
         return c.text(msgs.InvalidLimitMsg, 400)
     }
-    if (offset == null || offset == undefined || offset < 0) {
+    if (offset == null || offset == undefined || !Number.isInteger(offset) || offset < 0) {
         return c.text(msgs.InvalidOffsetMsg, 400)
     }
     const orderClause = orderBy || 'id desc';
@@ -790,14 +804,22 @@ export async function sendWebhook(
     const body = formatWebhookBody(settings.body, formatMap);
     let response: Response;
     try {
+        const method = typeof settings.method === 'string'
+            ? settings.method.toUpperCase() : 'POST';
+        if (!['POST', 'PUT', 'PATCH'].includes(method)) {
+            return { success: false, message: 'send webhook error: unsupported method' };
+        }
         response = await fetch(settings.url, {
-            method: settings.method,
+            method,
             headers,
             body: body,
             // Do not follow redirects: a public URL must not bounce the
             // request (with mail content) to a private/internal target.
+            // A hung endpoint must not stall inbound mail handling.
             redirect: 'manual',
+            signal: AbortSignal.timeout(10_000),
         });
+        await response.body?.cancel().catch(() => undefined);
     } catch (error) {
         console.log("send webhook error", error);
         return { success: false, message: `send webhook error: ${error instanceof Error ? error.message : String(error)}` };

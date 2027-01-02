@@ -22,16 +22,18 @@ export interface ProblemDetails {
   detail?: string
   instance?: string
   code?: string
-  errors?: Record<string, string[]>
+  errors?: string[]
+  /** MFA login challenge signalling (Core round-2 contract, feature-detected). */
+  mfa_required?: boolean
+  challenge_token?: string
 }
 
 export interface UserSessionInfo {
   id: string
   email: string
   display_name?: string | null
-  recovery_email?: string | null
   is_admin: boolean
-  csrf_token: string
+  is_verified?: boolean
   locale?: Locale
   privacy_shield_enabled?: boolean
   ai_fallback_enabled?: boolean
@@ -53,7 +55,7 @@ export interface ActiveSessionItem {
 }
 
 export type AliasKind = 'permanent' | 'temporary'
-export type AliasStatus = 'active' | 'disabled' | 'expired' | 'burned'
+export type AliasStatus = 'active' | 'disabled' | 'expired' | 'burned' | 'deleted'
 
 export interface SenderRule {
   id: string
@@ -75,7 +77,7 @@ export interface EmailAlias {
   first_sender_domain: string | null
   leak_flagged: boolean
   expires_at: string | null
-  message_count: number
+  message_count: number | null
   created_at: string
   rules?: SenderRule[]
 }
@@ -166,6 +168,7 @@ export interface WebhookDeliveryItem {
   status_code: number | null
   attempt: number
   delivered: boolean
+  status: string
   error: string | null
   created_at: string
 }
@@ -190,20 +193,13 @@ export interface UsageSummary {
   temp_inboxes_limit: number
   storage_used_bytes: number
   storage_limit_bytes: number
-  otps_today: number
-  daily_api_requests: number
-  daily_api_limit: number
-  daily_inbound_count: number
-  daily_inbound_limit: number
 }
 
 export interface AdminOverview {
-  workers_req_pct: number
-  d1_storage_pct: number
-  db_storage_pct: number
-  pending_buffer_depth: number
-  canary_healthy: boolean
-  canary_last_at: string | null
+  users_count: number
+  aliases_count: number
+  tombstones_count: number
+  open_abuse_reports: number
   kill_switches: {
     signups_paused: boolean
     temp_inboxes_paused: boolean
@@ -213,16 +209,15 @@ export interface AdminOverview {
     id: string
     email: string
     status: 'active' | 'suspended'
-    alias_count: number
-    storage_bytes: number
-    created_at: string
+    is_admin: boolean
+    is_verified: boolean
+    display_name: string | null
   }>
   abuse_reports: Array<{
     id: string
-    reporter: string
     target_address: string
     reason: string
-    status: 'open' | 'resolved'
+    status: string
     created_at: string
   }>
   audit_logs: Array<{
@@ -232,6 +227,8 @@ export interface AdminOverview {
     target: string
     created_at: string
   }>
+  /** Sub-endpoints (users/abuse/audit) that failed; lists may be incomplete. */
+  partial_errors?: string[]
 }
 
 export interface CursorPage<T> {

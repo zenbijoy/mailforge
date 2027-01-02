@@ -5,6 +5,9 @@ Minimal Chrome/Firefox Manifest V3 extension for one-click MailForge alias and 2
 ## Privacy & Permissions (Rule 13)
 
 - Requested permissions **only**: `storage`, `activeTab`, `clipboardWrite`.
+- Server access uses **optional host permissions**: on save/first use the
+  browser asks for access to exactly the MailForge origin you configured
+  (no blanket `<all_urls>`); without it the popup fetch is CORS-blocked.
 - **No** `<all_urls>` host permission.
 - **No** content scripts, no form auto-fill, no password reading, and no automatic verification-link clicking.
 - Uses only the active tab's **hostname** (never path, query string, or page content) as an optional alias note.

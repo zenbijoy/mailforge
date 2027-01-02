@@ -2,9 +2,8 @@ import { Context, Next } from 'hono';
 
 import { newAddress as createAddress } from '../common';
 import { generateRandomName } from '../utils/address_creation';
-import { buildTombstoneInsertSql } from '../utils/address_policy';
+import { buildTombstoneInsertSql, OUTBOUND_DISABLED_MESSAGE } from '../utils/address_policy';
 import i18n from '../i18n';
-import { ensureDefaultSendBalance, prepareSendBalanceRedemption } from '../mails_api/send_balance';
 import {
     getBooleanValue,
     getIntValue,
@@ -274,53 +273,6 @@ const redeemRole = async (
     });
 };
 
-const redeemSendBalance = async (
-    c: Context<HonoCustomType>,
-    rawAddress: unknown,
-    row: RedeemCodeRow,
-    redeemValue: Extract<RedeemValue, { type: RedeemType.SendBalance }>,
-) => {
-    const address = trimLower(rawAddress);
-    const msgs = i18n.getMessagesbyContext(c);
-    if (!address) return c.text(msgs.AddressNotFoundMsg, 400);
-    const addressExists = await c.env.DB.prepare(
-        `SELECT id FROM address WHERE name = ?`
-    ).bind(address).first<number>('id');
-    if (!addressExists) return c.text(msgs.AddressNotFoundMsg, 400);
-    await ensureDefaultSendBalance(c, address);
-
-    const redemptionResult: SendBalanceRedeemResult = {
-        type: redeemValue.type,
-        address,
-        amount: redeemValue.amount,
-    };
-    const encryptedResult = await encryptRedeemResult(c, row.id, JSON.stringify(redemptionResult));
-    const results = await c.env.DB.batch([
-        c.env.DB.prepare(
-            `UPDATE redeem_codes
-             SET redeemed = 1, redeemed_at = datetime('now'), result = ?, updated_at = datetime('now')
-             WHERE id = ? AND code = ? AND redeem_type = ? AND value = ?
-             AND enabled = 1 AND redeemed = 0
-             AND datetime(expires_at) > datetime('now')
-             AND EXISTS (SELECT 1 FROM address WHERE id = ? AND name = ?)`
-        ).bind(encryptedResult, row.id, row.code, row.redeem_type, row.value, addressExists, address),
-        await prepareSendBalanceRedemption(c, address, redeemValue.amount),
-    ]);
-    if ((results[0].meta.changes ?? 0) !== 1 || (results[1].meta.changes ?? 0) !== 1) {
-        return c.text(msgs.RedeemCodeUnavailableMsg, 409);
-    }
-    const balance = await c.env.DB.prepare(
-        `SELECT balance FROM address_sender WHERE address = ?`
-    ).bind(address).first<number>('balance');
-    return c.json({
-        success: true,
-        type: redeemValue.type,
-        address,
-        amount: redeemValue.amount,
-        balance,
-    });
-};
-
 const claimRedeemedAddress = async (
     c: Context<HonoCustomType>,
     row: RedeemCodeRow,
@@ -431,7 +383,9 @@ const redeemCode = async (c: Context<HonoCustomType>) => {
         return await redeemRole(c, body.user_email, row, redeemValue);
     }
     if (redeemValue.type === RedeemType.SendBalance) {
-        return await redeemSendBalance(c, body.address, row, redeemValue);
+        // Rule 2 (receive-first): send-balance grants are outbound access
+        // and stay disabled in Lite, including pre-existing codes.
+        return c.text(OUTBOUND_DISABLED_MESSAGE, 403);
     }
     return await redeemAddress(c, body, row, redeemValue);
 };

@@ -37,7 +37,17 @@ class StalwartJmapConfig:
 
     @property
     def jmap_url(self) -> str:
-        return f"{self.base_url.rstrip('/')}{STALWART_JMAP_PATH}"
+        base = self.base_url.rstrip("/")
+        # The bearer token must never travel over plaintext HTTP except to
+        # a loopback Stalwart instance.
+        if not (
+            base.startswith("https://")
+            or base.startswith("http://localhost")
+            or base.startswith("http://127.0.0.1")
+            or base.startswith("http://[::1]")
+        ):
+            raise JmapError("Stalwart base_url must use HTTPS (or loopback HTTP)")
+        return f"{base}{STALWART_JMAP_PATH}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +87,10 @@ class StalwartJmapAdapter:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(self._config.timeout_seconds)}
+        kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(self._config.timeout_seconds),
+            "trust_env": False,
+        }
         if self._transport is not None:
             kwargs["transport"] = self._transport
 
@@ -85,7 +98,10 @@ class StalwartJmapAdapter:
             resp = await client.post(self._config.jmap_url, json=payload, headers=headers)
         if resp.status_code >= 400:
             raise JmapError(f"Stalwart JMAP HTTP {resp.status_code}")
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise JmapError("Stalwart JMAP returned non-JSON response") from exc
         if not isinstance(data, dict) or "methodResponses" not in data:
             raise JmapError("Invalid JMAP response envelope")
         return data
@@ -164,6 +180,9 @@ class StalwartJmapAdapter:
         )
         responses = data.get("methodResponses", [])
         if not responses or responses[0][0] == "error":
+            raise JmapError("Failed to update Stalwart principal aliases")
+        body = responses[0][1] if len(responses[0]) > 1 else {}
+        if isinstance(body, dict) and body.get("notUpdated"):
             raise JmapError("Failed to update Stalwart principal aliases")
         return {"principal_id": principal_id, "alias": norm, "updated": True}
 

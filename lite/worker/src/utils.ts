@@ -96,7 +96,7 @@ export const getBooleanValue = (
         return value;
     }
     if (typeof value === "string") {
-        return value === "true";
+        return value.trim().toLowerCase() === "true";
     }
     return false;
 }
@@ -126,13 +126,18 @@ export const getStringArray = (
     // check if value is an array, if not use json.parse
     if (!Array.isArray(value)) {
         try {
-            return JSON.parse(value);
+            const parsed: unknown = JSON.parse(value);
+            // A JSON object/string here used to crash callers (.map/.some)
+            // or fail junk-mail checks open; only string arrays are valid.
+            return Array.isArray(parsed)
+                ? parsed.filter((item): item is string => typeof item === "string")
+                : [];
         } catch (e) {
             console.error("Failed to parse value", e);
             return [];
         }
     }
-    return value;
+    return value.filter((item): item is string => typeof item === "string");
 }
 
 export const trimLower = (
@@ -371,6 +376,8 @@ export const checkCfTurnstile = async (
     const result = await fetch(url, {
         body: formData,
         method: 'POST',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
     });
     if (!result.ok) {
         throw new Error("Captcha verification unavailable");

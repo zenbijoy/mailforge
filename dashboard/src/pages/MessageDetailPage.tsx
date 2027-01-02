@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AlertTriangle, ArrowLeft, Check, Copy, Download, EyeOff, KeyRound, ShieldCheck } from 'lucide-react'
-import { mailforgeApi } from '../lib/api'
+import { ApiError, mailforgeApi } from '../lib/api'
 import { formatBytes, formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import { sanitizeEmailHtml } from '../lib/sanitize'
@@ -35,10 +35,15 @@ export function MessageDetailPage({
   const [message, setMessage] = useState<EmailMessageDetail | null>(initialMessage)
   const [loading, setLoading] = useState(!initialMessage)
   const [allowRemoteImages, setAllowRemoteImages] = useState(false)
+  const [showText, setShowText] = useState(false)
   const [copiedOtp, setCopiedOtp] = useState(false)
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
 
   useEffect(() => {
-    setAllowRemoteImages(false)
+    // Privacy Shield setting (Settings page) controls the default; the
+    // per-message button below can still opt in for one message.
+    setAllowRemoteImages(localStorage.getItem('mailforge_privacy_shield') === 'false')
+    setShowText(false)
     setCopiedOtp(false)
     if (initialMessage && initialMessage.id === messageId) {
       setMessage(initialMessage)
@@ -50,7 +55,12 @@ export function MessageDetailPage({
     mailforgeApi
       .getMessage(messageId)
       .then((detail) => {
-        if (active) setMessage(detail)
+        if (!active) return
+        setMessage(detail)
+        if (!detail.is_read) {
+          // Opening a message marks it read; failure is non-fatal.
+          void mailforgeApi.updateMessage(detail.id, { is_read: true }).catch(() => {})
+        }
       })
       .catch((err) => {
         if (active) onToast('error', 'Failed to load message', err instanceof Error ? err.message : undefined)
@@ -78,6 +88,21 @@ export function MessageDetailPage({
       setTimeout(() => setCopiedOtp(false), 2000)
     } catch {
       onToast('error', 'Clipboard copy failed')
+    }
+  }
+
+  const handleDownload = async (att: { id: string; download_url: string; filename: string }) => {
+    setDownloadingId(att.id)
+    try {
+      await mailforgeApi.downloadAttachment(att)
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 501 || err.status === 404)) {
+        onToast('error', t('attachmentUnavailable'))
+      } else {
+        onToast('error', t('loadFailed'), err instanceof Error ? err.message : undefined)
+      }
+    } finally {
+      setDownloadingId(null)
     }
   }
 
@@ -172,6 +197,15 @@ export function MessageDetailPage({
             <StatusBadge label={`DKIM: ${message.trust.dkim.toUpperCase()}`} tone={verdictTone(message.trust.dkim)} mono />
             <StatusBadge label={`DMARC: ${message.trust.dmarc.toUpperCase()}`} tone={verdictTone(message.trust.dmarc)} mono />
           </div>
+          {message.trust.warnings.length > 0 && (
+            <div className="p-3 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs space-y-1">
+              {message.trust.warnings.map((warning) => (
+                <p key={warning} className="flex items-center gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> {warning}
+                </p>
+              ))}
+            </div>
+          )}
           {(message.trust.punycode_flagged || message.trust.homograph_flagged || message.trust.reply_to_mismatch || linkMismatch) && (
             <div className="p-3 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs space-y-1">
               {(message.trust.punycode_flagged || message.trust.homograph_flagged) && (
@@ -188,8 +222,28 @@ export function MessageDetailPage({
         </div>
 
         {/* Sandboxed Mail Body */}
+        {message.html_body && message.text_plain && (
+          <div className="flex gap-1.5" role="group" aria-label="Message body view">
+            <button
+              type="button"
+              aria-pressed={!showText}
+              onClick={() => setShowText(false)}
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium border ${!showText ? 'bg-[var(--mf-accent-soft)] border-[var(--mf-accent)] text-[var(--mf-accent)]' : 'border-[var(--mf-border)] text-[var(--mf-text-muted)]'}`}
+            >
+              {t('htmlView')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={showText}
+              onClick={() => setShowText(true)}
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium border ${showText ? 'bg-[var(--mf-accent-soft)] border-[var(--mf-accent)] text-[var(--mf-accent)]' : 'border-[var(--mf-border)] text-[var(--mf-text-muted)]'}`}
+            >
+              {t('textView')}
+            </button>
+          </div>
+        )}
         <SandboxedMailFrame
-          html={message.html_body}
+          html={showText ? null : message.html_body}
           textPlain={message.text_plain}
           allowRemoteImages={allowRemoteImages}
           dark={theme === 'dark'}
@@ -212,17 +266,18 @@ export function MessageDetailPage({
                   <div className="min-w-0">
                     <p className="text-sm font-medium truncate">{att.filename}</p>
                     <p className="text-xs text-[var(--mf-text-muted)] mf-mono">
-                      {formatBytes(att.size_bytes)} · SHA-256: {att.sha256.slice(0, 16)}…
+                      {formatBytes(att.size_bytes)}{att.sha256 ? ` · SHA-256: ${att.sha256.slice(0, 16)}…` : ''}
                     </p>
                   </div>
-                  <a
-                    href={att.download_url}
-                    download={att.filename}
-                    rel="noopener noreferrer"
-                    className="mf-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium"
+                  <button
+                    type="button"
+                    disabled={downloadingId === att.id}
+                    onClick={() => void handleDownload(att)}
+                    aria-label={`${t('download')} ${att.filename}`}
+                    className="mf-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium disabled:opacity-60"
                   >
-                    <Download className="h-3.5 w-3.5" /> Download
-                  </a>
+                    <Download className="h-3.5 w-3.5" /> {t('download')}
+                  </button>
                 </li>
               ))}
             </ul>

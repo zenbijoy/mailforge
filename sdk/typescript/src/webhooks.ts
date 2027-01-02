@@ -28,16 +28,20 @@ const timingSafeEqualStrings = (a: string, b: string): boolean => {
     return diff === 0;
 };
 
-const decodeSecret = (secret: string): Uint8Array => {
+const decodeSecret = (secret: string): Uint8Array | null => {
     if (secret.startsWith("whsec_")) {
-        return decodeBase64(secret.slice("whsec_".length));
+        try {
+            return decodeBase64(secret.slice("whsec_".length));
+        } catch {
+            return null; // malformed whsec_ secret: fail closed, never throw
+        }
     }
     return encoder.encode(secret);
 };
 
 export interface VerifyWebhookParams {
     secret: string;
-    payload: string;
+    payload: string | Uint8Array;
     webhookId: string;
     webhookTimestamp: string;
     webhookSignature: string;
@@ -58,14 +62,17 @@ export const verifyWebhookSignature = async ({
         return false;
     }
     const tsStr = webhookTimestamp.trim();
-    if (!/^\d+$/.test(tsStr)) {
+    if (!/^[0-9]{1,12}$/.test(tsStr)) {
         return false;
     }
-    if (Math.abs(nowSeconds - Number.parseInt(tsStr, 10)) > maxSkewSeconds) {
+    if (maxSkewSeconds < 0 || Math.abs(nowSeconds - Number.parseInt(tsStr, 10)) > maxSkewSeconds) {
         return false;
     }
 
     const keyBytes = decodeSecret(secret);
+    if (!keyBytes || keyBytes.length === 0) {
+        return false;
+    }
     const key = await crypto.subtle.importKey(
         "raw",
         keyBytes as unknown as BufferSource,
@@ -73,8 +80,12 @@ export const verifyWebhookSignature = async ({
         false,
         ["sign"],
     );
-    const signedContent = `${webhookId}.${tsStr}.${payload}`;
-    const sigBuf = await crypto.subtle.sign("HMAC", key, encoder.encode(signedContent));
+    const prefix = encoder.encode(`${webhookId}.${tsStr}.`);
+    const body = typeof payload === "string" ? encoder.encode(payload) : payload;
+    const signedContent = new Uint8Array(prefix.length + body.length);
+    signedContent.set(prefix);
+    signedContent.set(body, prefix.length);
+    const sigBuf = await crypto.subtle.sign("HMAC", key, signedContent as BufferSource);
     const expected = `v1,${encodeBase64(new Uint8Array(sigBuf))}`;
 
     return webhookSignature

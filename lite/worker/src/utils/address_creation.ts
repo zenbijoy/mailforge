@@ -3,6 +3,7 @@ import { CONSTANTS } from '../constants';
 import { AddressCreationSettings } from '../models';
 import { getBooleanValue, getIntValue, getJsonSetting, getRandomSubdomainDomains, getStringValue, trimLower as normalizeDomainValue } from '../utils';
 import { assertNotReservedLocalPart, isReservedLocalPart } from './reserved_names';
+import { randomStringFromCharset } from './address_policy';
 
 export const DEFAULT_NAME_REGEX = /[^a-z0-9]/g;
 const DEFAULT_RANDOM_SUBDOMAIN_LENGTH = 8;
@@ -29,12 +30,10 @@ export const generateRandomName = (c: Context<HonoCustomType>): string => {
         1
     );
 
-    // Build full name recursively until minimum length is reached
-    const buildName = (currentName: string = ""): string => {
-        return currentName.length >= minLength
-            ? currentName
-            : buildName(currentName + Math.random().toString(36).substring(2, 15));
-    };
+    // CSPRNG: random addresses must not be predictable (Math.random
+    // output can be reconstructed from observed values).
+    const buildName = (): string =>
+        randomStringFromCharset("abcdefghijklmnopqrstuvwxyz0123456789", Math.max(minLength, 12));
 
     const MAX_RANDOM_NAME_ATTEMPTS = 20;
     for (let attempt = 0; attempt < MAX_RANDOM_NAME_ATTEMPTS; attempt++) {
@@ -53,11 +52,7 @@ export const generateRandomSubdomain = (c: Context<HonoCustomType>): string => {
         Math.max(getIntValue(c.env.RANDOM_SUBDOMAIN_LENGTH, DEFAULT_RANDOM_SUBDOMAIN_LENGTH), 1),
         63
     );
-    let subdomain = "";
-    for (let i = 0; i < length; i++) {
-        subdomain += charset.charAt(Math.floor(Math.random() * charset.length));
-    }
-    return subdomain;
+    return randomStringFromCharset(charset, length);
 }
 
 export const allowRandomSubdomainForDomain = (

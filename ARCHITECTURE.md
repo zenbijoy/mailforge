@@ -62,7 +62,7 @@ X-MF-Signature: v1=HMAC-SHA256(key, timestamp\nrecipient\nsender\nsha256(body))
 
 ## 4. Core data model & tenant isolation
 
-Entities: `User`, `UserProfile`, `Mailbox`, `EmailAlias` (`permanent` | `temporary`, `expires_at`), `AddressTombstone`, `Domain`, `DomainVerification`, `EmailMessageMetadata`, `MessageContent` (AES-256-GCM encrypted), `AttachmentMetadata`, `OtpDetection`, `SenderRule`, `InboundReceipt`, `ApiKey`, `Webhook`, `WebhookDelivery`, `OutboxEvent`, `Subscription`, `UsageRecord`, `InviteCode`, `AbuseReport`, `AuditLog`, `UserSession`.
+Entities: `User`, `UserProfile`, `Mailbox`, `EmailAlias` (`permanent` | `temporary`, `expires_at`), `AddressTombstone`, `Domain`, `DomainVerification`, `EmailMessageMetadata`, `MessageContent` (AES-256-GCM encrypted), `AttachmentMetadata`, `OtpDetection`, `SenderRule`, `InboundReceipt`, `ApiKey`, `Webhook`, `WebhookDelivery`, `OutboxEvent`, `Subscription`, `UsageRecord`, `InviteCode`, `AbuseReport`, `AuditLog`, `UserSession`, `MfaCredential`, `MfaRecoveryCode`, `PushSubscription` (26 entities).
 
 - **Keys:** UUIDv7 primary keys, `created_at` / `updated_at`, foreign keys, indexes matching every list query.
 - **Unique normalized address:** enforced globally across `EmailAlias` and `AddressTombstone` so deleted/expired addresses can never be reissued.
@@ -100,7 +100,7 @@ No network access, no OTP logging:
 - **REST `/api/v1`:** Auth, Aliases, Messages, Temporary Inboxes (incl. `wait?for=otp`), Webhooks, API Keys, Domains (Phase 10), Usage, SSE `/events`, Account Export/Delete.
 - **Conventions:** OpenAPI, cursor pagination, RFC 9457 `problem+json`, rate-limit headers, `Idempotency-Key` on creates.
 - **Webhooks:** Standard Webhooks HMAC-SHA256 + transactional outbox + TaskIQ retries (30 s, 2 m, 10 m, 1 h, 6 h, 24 h) + dead-letter + secret rotation overlap. Strict SSRF guard: HTTPS:443 only, DNS resolve & reject private/loopback/link-local/CGNAT/reserved IPv4 & IPv6, connect to verified IP, no redirects, 5 s timeout, capped response.
-- **Clients:** OpenAPI-generated TS & Python SDKs, CLI (`mailforge`), FastMCP server.
+- **Clients:** Hand-written TS & Python SDKs (kept aligned with `core/openapi.json` and the Core serializers), CLI (`mailforge`), FastMCP server.
 
 ## 8. Operations & Phase 10 notes
 

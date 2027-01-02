@@ -159,15 +159,37 @@ export function sanitizeEmailHtml(
 
   for (const source of Array.from(doc.querySelectorAll('source'))) {
     const srcset = (source.getAttribute('srcset') || '').trim()
-    if (srcset && !allowRemoteImages && REMOTE_URL_RE.test(srcset)) {
+    // Any remote candidate anywhere in the srcset counts, not just a
+    // leading one ("/local.png 1x, https://tracker/x.png 2x" bypass).
+    if (srcset && !allowRemoteImages && /(?:https?:)?\/\//i.test(srcset)) {
       source.removeAttribute('srcset')
       blockedRemoteImages += 1
+    }
+    const src = (source.getAttribute('src') || '').trim()
+    if (src && !allowRemoteImages && REMOTE_URL_RE.test(src)) {
+      source.removeAttribute('src')
+      blockedRemoteImages += 1
+    }
+  }
+
+  // Remote media/posters are never needed to read mail; strip when blocked
+  // (the iframe CSP also blocks them, this keeps stats honest).
+  if (!allowRemoteImages) {
+    for (const media of Array.from(doc.querySelectorAll('video, audio'))) {
+      for (const attr of ['src', 'poster']) {
+        const value = (media.getAttribute(attr) || '').trim()
+        if (value && REMOTE_URL_RE.test(value)) {
+          media.removeAttribute(attr)
+          blockedRemoteImages += 1
+        }
+      }
     }
   }
 
   for (const link of Array.from(doc.querySelectorAll('a'))) {
     const rawHref = (link.getAttribute('href') || '').trim()
     if (!rawHref) continue
+    link.removeAttribute('ping')
     if (/^(?:javascript|vbscript|data:)/i.test(rawHref)) {
       link.removeAttribute('href')
       continue

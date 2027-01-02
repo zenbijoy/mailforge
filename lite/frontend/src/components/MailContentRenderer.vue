@@ -137,7 +137,9 @@ const sanitizedMail = computed(() => blockRemoteContent(mailHtml.value, {
   preserveDirection: true,
 }));
 const iframeMailHtml = computed(() => {
-  if (allowRemoteImages.value && translated.value?.html === undefined) return mailHtml.value;
+  // Always the sanitized HTML, even after the user opts into remote
+  // images: the raw path let hostile markup (meta refresh, forms,
+  // unsanitized handlers) into a same-origin srcdoc frame.
   const { html, direction } = sanitizedMail.value;
   return direction ? `<body dir="${direction}">${html}</body>` : html;
 });
@@ -318,7 +320,7 @@ const handleSaveToS3 = async (filename: string, blob: Blob) => {
       </div>
       <pre v-if="showTranslatedText && translated" class="mail-text mail-translation" :lang="translated.language">{{ translated.text }}</pre>
       <pre v-else-if="showTextMail" class="mail-text">{{ mail.text }}</pre>
-      <iframe v-else-if="useIframeShowMail" :srcdoc="iframeMailHtml" class="mail-iframe" sandbox="allow-same-origin allow-popups">
+      <iframe v-else-if="useIframeShowMail" :srcdoc="iframeMailHtml" class="mail-iframe" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" title="Email content">
       </iframe>
       <ShadowHtmlComponent v-else :key="mail.id" :htmlContent="sanitizedMail.html" :direction="sanitizedMail.direction"
         :isDark="isDark" class="mail-html" />
@@ -354,7 +356,7 @@ const handleSaveToS3 = async (filename: string, blob: Blob) => {
       <div class="fullscreen-mail-content" :class="{ 'dark-mode': isDark }" :lang="translated?.language">
         <pre v-if="showTranslatedText && translated" class="mail-text mail-translation" :lang="translated.language">{{ translated.text }}</pre>
         <pre v-else-if="showTextMail" class="mail-text">{{ mail.text }}</pre>
-        <iframe v-else-if="useIframeShowMail" :srcdoc="iframeMailHtml" class="mail-iframe" sandbox="allow-same-origin allow-popups">
+        <iframe v-else-if="useIframeShowMail" :srcdoc="iframeMailHtml" class="mail-iframe" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" title="Email content">
         </iframe>
         <ShadowHtmlComponent v-else :key="mail.id" :htmlContent="sanitizedMail.html" :direction="sanitizedMail.direction"
           :isDark="isDark" class="mail-html" />

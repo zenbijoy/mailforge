@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Layout } from './components/Layout'
 import { ToastStack } from './components/Toast'
-import { ApiError, mailforgeApi, setCsrfToken, useMailForgeEvents } from './lib/api'
+import { ApiError, isSseKeepalive, mailforgeApi, setUnauthorizedHandler, useMailForgeEvents } from './lib/api'
 import { translate, type I18nKey } from './lib/i18n'
 import { AdminPage } from './pages/AdminPage'
 import { AliasesPage } from './pages/AliasesPage'
@@ -69,7 +69,6 @@ export function App() {
       .me()
       .then((session) => {
         if (!active) return
-        setCsrfToken(session.csrf_token)
         setUser(session)
         setOffline(false)
       })
@@ -89,13 +88,27 @@ export function App() {
     }
   }, [])
 
+  // If the session expires mid-use, return to sign-in instead of leaving
+  // every page silently empty.
+  useEffect(() => {
+    if (!user) return
+    setUnauthorizedHandler(() => {
+      setUser(null)
+      pushToast('error', t('sessionExpired'))
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [user, pushToast, t])
+
   const handleSseEvent = useCallback(
     (eventType: string) => {
+      // 'connected'/heartbeat fire on every (re)connect; refetching then
+      // made every page reload on each reconnect cycle.
+      if (isSseKeepalive(eventType)) return
       setRefreshTick((tick) => tick + 1)
       if (eventType === 'otp.detected') {
         pushToast('info', t('otpDetectedTitle'))
       } else if (eventType === 'quota.warning') {
-        pushToast('warning', 'Quota warning threshold reached')
+        pushToast('warning', t('quotaWarning'))
       }
     },
     [pushToast, t],
@@ -114,7 +127,6 @@ export function App() {
     } catch {
       // Clear local session regardless
     }
-    setCsrfToken(null)
     setUser(null)
     setActivePage('overview')
   }
@@ -218,10 +230,7 @@ export function App() {
             onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
             locale={locale}
             onToggleLocale={() => setLocale((prev) => (prev === 'en' ? 'bn' : 'en'))}
-            onDeleted={() => {
-              setCsrfToken(null)
-              setUser(null)
-            }}
+            onDeleted={() => setUser(null)}
             onToast={pushToast}
           />
         )}

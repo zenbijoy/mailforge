@@ -5,13 +5,16 @@ import { formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import type { WebhookItem } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface WebhooksPageProps {
   t: (key: I18nKey) => string
   onToast: (tone: 'success' | 'error' | 'info', title: string, detail?: string) => void
 }
 
-const EVENTS = ['message.received', 'otp.detected', 'alias.burned', 'quota.warning']
+// Core VALID_WEBHOOK_EVENTS: only these two are accepted; offering others
+// guaranteed a 400 on create.
+const EVENTS = ['message.received', 'otp.detected']
 
 export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
   const [hooks, setHooks] = useState<WebhookItem[]>([])
@@ -20,13 +23,16 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
   const [includeOtp, setIncludeOtp] = useState(false) // explicit opt-in, OFF by default
   const [loading, setLoading] = useState(true)
   const [rotatedSecret, setRotatedSecret] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState(false)
+  const [creating, setCreating] = useState(false)
 
   const load = async () => {
     setLoading(true)
+    setLoadError(false)
     try {
       setHooks(await mailforgeApi.listWebhooks())
     } catch {
-      // Offline banner shows connectivity
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
@@ -46,18 +52,28 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
       onToast('error', 'Webhook URL must use HTTPS (port 443)')
       return
     }
+    if (events.length === 0) {
+      onToast('error', 'Select at least one event')
+      return
+    }
+    if (creating) return
+    setCreating(true)
     try {
-      await mailforgeApi.createWebhook({
+      const created = await mailforgeApi.createWebhook({
         url: url.trim(),
         events,
         include_otp: includeOtp,
       })
+      // Signing secret is returned only at creation; surface it once.
+      if (created.signing_secret) setRotatedSecret(created.signing_secret)
       setUrl('')
       setIncludeOtp(false)
       onToast('success', 'Webhook created')
       await load()
     } catch (err) {
       onToast('error', 'Create failed', err instanceof Error ? err.message : undefined)
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -78,6 +94,15 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
       onToast('info', 'Redelivery queued')
     } catch (err) {
       onToast('error', 'Redelivery failed', err instanceof Error ? err.message : undefined)
+    }
+  }
+
+  const handleToggleEnabled = async (hook: WebhookItem) => {
+    try {
+      await mailforgeApi.updateWebhook(hook.id, { enabled: !hook.enabled })
+      await load()
+    } catch (err) {
+      onToast('error', 'Update failed', err instanceof Error ? err.message : undefined)
     }
   }
 
@@ -136,14 +161,14 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
           <span>{t('webhookIncludeOtp')}</span>
         </label>
 
-        <button type="submit" className="mf-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium">
+        <button type="submit" disabled={creating} className="mf-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-60">
           <Plus className="h-4 w-4" /> {t('webhookCreateBtn')}
         </button>
       </form>
 
       {rotatedSecret && (
         <div className="mf-card p-4 border-amber-500/40 bg-amber-500/10 space-y-2">
-          <p className="text-xs font-medium">New webhook signing secret (copy once):</p>
+          <p className="text-xs font-medium">{t('webhookSecretOnce')}:</p>
           <code className="block mf-mono text-xs break-all p-2 rounded bg-black/10">{rotatedSecret}</code>
           <button type="button" onClick={() => setRotatedSecret(null)} className="mf-btn-secondary px-3 py-1 rounded text-xs">
             {t('close')}
@@ -151,6 +176,9 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
         </div>
       )}
 
+      {loadError && !loading ? (
+        <LoadError message={t('loadFailed')} retryLabel={t('retry')} onRetry={() => void load()} />
+      ) : (
       <div className="space-y-4">
         {loading ? (
           <div className="mf-card p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
@@ -167,10 +195,14 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
                     {hook.include_otp && <StatusBadge label="OTP payload ON" tone="warning" />}
                   </div>
                   <p className="text-xs text-[var(--mf-text-muted)] mt-1">
-                    {hook.description || 'No description'} · Secret: <span className="mf-mono">{hook.secret_prefix}…</span> · Events: <span className="mf-mono">{hook.events.join(', ')}</span>
+                    Events: <span className="mf-mono">{hook.events.join(', ') || '—'}</span>
+                    {hook.created_at ? <> · Created: {formatDateTime(hook.created_at)}</> : null}
                   </p>
                 </div>
                 <div className="flex gap-1.5">
+                  <button type="button" onClick={() => void handleToggleEnabled(hook)} className="mf-btn-secondary px-2.5 py-1.5 rounded-lg text-xs">
+                    {hook.enabled ? t('pause') : t('enable')}
+                  </button>
                   <button type="button" onClick={() => handleRotate(hook)} className="mf-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs">
                     <RefreshCw className="h-3.5 w-3.5" /> {t('webhookRotateBtn')}
                   </button>
@@ -187,10 +219,10 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
                     {hook.deliveries.slice(0, 5).map((d) => (
                       <li key={d.id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="mf-mono">
-                          <StatusBadge label={d.delivered ? `${d.status_code ?? 200}` : `FAIL ${d.status_code ?? ''}`} tone={d.delivered ? 'success' : 'danger'} mono />{' '}
-                          {d.event_type} · attempt {d.attempt} · {formatDateTime(d.created_at)}
+                          <StatusBadge label={d.delivered ? `${d.status_code ?? 200}` : `${d.status || 'failed'}${d.status_code ? ` ${d.status_code}` : ''}`} tone={d.delivered ? 'success' : d.status === 'pending' ? 'warning' : 'danger'} mono />{' '}
+                          {d.event_type} · attempt {d.attempt}{d.created_at ? ` · ${formatDateTime(d.created_at)}` : ''}{d.error ? ` · ${d.error}` : ''}
                         </span>
-                        {!d.delivered && (
+                        {!d.delivered && d.status !== 'pending' && (
                           <button type="button" onClick={() => handleRedeliver(hook.id, d.id)} className="text-[var(--mf-accent)] hover:underline inline-flex items-center gap-1">
                             <RotateCcw className="h-3 w-3" /> {t('webhookRedeliverBtn')}
                           </button>
@@ -204,6 +236,7 @@ export function WebhooksPage({ t, onToast }: WebhooksPageProps) {
           ))
         )}
       </div>
+      )}
     </div>
   )
 }

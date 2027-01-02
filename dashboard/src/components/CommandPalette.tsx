@@ -91,13 +91,26 @@ export function CommandPalette({
     return items.filter((i) => i.label.toLowerCase().includes(q) || i.group.toLowerCase().includes(q))
   }, [items, query])
 
+  const previouslyFocused = useRef<Element | null>(null)
+
   useEffect(() => {
     if (open) {
+      previouslyFocused.current = document.activeElement
       setQuery('')
       setIndex(0)
       setTimeout(() => inputRef.current?.focus(), 0)
+    } else if (previouslyFocused.current instanceof HTMLElement) {
+      previouslyFocused.current.focus()
+      previouslyFocused.current = null
     }
   }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    document
+      .getElementById(`mf-command-${index}`)
+      ?.scrollIntoView({ block: 'nearest' })
+  }, [index, open])
 
   useEffect(() => {
     if (!open) return
@@ -111,6 +124,10 @@ export function CommandPalette({
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
         setIndex((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0))
+      } else if (e.key === 'Tab') {
+        // Keep focus inside the modal palette.
+        e.preventDefault()
+        inputRef.current?.focus()
       } else if (e.key === 'Enter' && filtered[index]) {
         e.preventDefault()
         filtered[index].run()
@@ -146,13 +163,18 @@ export function CommandPalette({
               setIndex(0)
             }}
             placeholder="Jump to a desk, switch theme, or run an action…"
+            aria-label="Command palette search"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="mf-command-list"
+            aria-activedescendant={filtered[index] ? `mf-command-${index}` : undefined}
             className="flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--mf-text-muted)]"
           />
           <kbd className="mf-mono text-[10px] px-1.5 py-0.5 border border-[var(--mf-border)] rounded text-[var(--mf-text-muted)]">
             ESC
           </kbd>
         </div>
-        <ul className="max-h-72 overflow-y-auto p-1.5">
+        <ul id="mf-command-list" role="listbox" aria-label="Commands" className="max-h-72 overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
             <li className="px-3 py-6 text-center text-xs text-[var(--mf-text-muted)]">No matching command.</li>
           ) : (
@@ -160,8 +182,12 @@ export function CommandPalette({
               const Icon = item.icon
               const active = i === index
               return (
-                <li key={item.id}>
+                <li key={item.id} role="presentation">
                   <button
+                    id={`mf-command-${i}`}
+                    role="option"
+                    aria-selected={active}
+                    tabIndex={-1}
                     type="button"
                     onMouseEnter={() => setIndex(i)}
                     onClick={() => {

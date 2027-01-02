@@ -98,12 +98,15 @@ def normalize_recipient(raw_recipient: str | None) -> str | None:
     if lower.count("@") != 1:
         return None
     local, domain = lower.split("@", 1)
+    domain = domain.rstrip(".")
     if not local or not domain or not _LOCAL_RE.match(local):
         return None
     if not _DOMAIN_RE.match(domain) or ".." in domain:
         return None
+    if "+" in local and not local.split("+", 1)[1]:
+        return None  # empty +tag is not a deliverable address form
     base_local = local.split("+", 1)[0]
-    if not base_local:
+    if not base_local or base_local.startswith(".") or base_local.endswith("."):
         return None
     return f"{base_local}@{domain}"
 

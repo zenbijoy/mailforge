@@ -16,6 +16,7 @@ import { formatBytes, formatDateTime, pct } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import type { EmailMessageSummary, OtpInfo, PageId, UsageSummary } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface OverviewPageProps {
   t: (key: I18nKey) => string
@@ -54,13 +55,19 @@ export function OverviewPage({
   const [usage, setUsage] = useState<UsageSummary | null>(null)
   const [recent, setRecent] = useState<EmailMessageSummary[]>([])
   const [otps, setOtps] = useState<OtpInfo[]>([])
+  const [otpTotal, setOtpTotal] = useState(0)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
   const [busy, setBusy] = useState(false)
+  const [partialError, setPartialError] = useState(false)
 
   useEffect(() => {
     let active = true
     setLoading(true)
+    setLoadError(false)
+    setPartialError(false)
     Promise.allSettled([
       mailforgeApi.getUsage(),
       mailforgeApi.listMessages({ folder: 'inbox' }),
@@ -70,7 +77,13 @@ export function OverviewPage({
         if (!active) return
         if (u.status === 'fulfilled') setUsage(u.value)
         if (m.status === 'fulfilled') setRecent(m.value.items.slice(0, 6))
-        if (o.status === 'fulfilled') setOtps(o.value.items.slice(0, 4))
+        if (o.status === 'fulfilled') { setOtps(o.value.items.slice(0, 4)); setOtpTotal(o.value.items.length) }
+        const rejected = [u, m, o].filter((r) => r.status === 'rejected').length
+        if (rejected === 3) {
+          setLoadError(true)
+        } else if (rejected > 0) {
+          setPartialError(true)
+        }
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -78,7 +91,7 @@ export function OverviewPage({
     return () => {
       active = false
     }
-  }, [refreshTick])
+  }, [refreshTick, reloadTick])
 
   const handleQuickAlias = async () => {
     setBusy(true)
@@ -157,6 +170,19 @@ export function OverviewPage({
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <LoadError
+          message={t('loadFailed')}
+          retryLabel={t('retry')}
+          onRetry={() => setReloadTick((v) => v + 1)}
+        />
+      )}
+      {partialError && !loadError && (
+        <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+          {t('partialLoadWarning')}
+        </p>
+      )}
 
       {/* Signature live architecture pipeline strip */}
       <section className="mf-card p-4 overflow-x-auto" aria-label="Inbound security pipeline">
@@ -291,7 +317,7 @@ export function OverviewPage({
               {t('kpiOtpsToday')}
             </p>
             <p className="text-2xl font-bold mf-mono mt-1 text-[var(--mf-stamp)]">
-              {usage ? String(usage.otps_today) : '—'}
+              {loading ? '—' : String(otpTotal)}
             </p>
           </div>
           <div className="flex items-center justify-between pt-2 mt-2 border-t border-[var(--mf-border)]">

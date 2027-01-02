@@ -71,6 +71,9 @@ class AttachmentInfo:
     sha256: str
     is_inline: bool
     is_dangerous_inline: bool
+    # Decoded body, bounded by the parser's decoded-total cap. Stored
+    # encrypted at ingest (per-file cap); never rendered inline.
+    content: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -140,7 +143,7 @@ def _decode_payload_bytes(payload: bytes, charset: str | None) -> str:
         seen.add(enc)
         try:
             return payload.decode(enc)
-        except (UnicodeDecodeError, LookupError):
+        except Exception:  # noqa: BLE001,S112 - hostile charset (e.g. zip_codec) must not crash ingest
             continue
     return payload.decode("utf-8", errors="replace")
 
@@ -158,9 +161,22 @@ def _check_raw_header_size(raw_eml: bytes, max_header_bytes: int) -> None:
         raise MimeLimitError(f"Header block exceeds {max_header_bytes} bytes")
 
 
-def parse_authentication_results(headers: list[tuple[str, str]]) -> AuthResults:
-    """Parse SPF/DKIM/DMARC outcomes from Authentication-Results and Received-SPF."""
+def parse_authentication_results(
+    headers: list[tuple[str, str]],
+    *,
+    trusted_authserv_id: str | None = None,
+) -> AuthResults:
+    """Parse SPF/DKIM/DMARC outcomes from Authentication-Results and Received-SPF.
+
+    These headers are trivially forged by the sender, so they are only
+    trusted when ``trusted_authserv_id`` is configured and matches the
+    Authentication-Results authserv-id (the first token). With no trusted
+    id configured, all results stay ``"none"``.
+    """
     values: dict[str, str] = {"spf": "none", "dkim": "none", "dmarc": "none"}
+    if not trusted_authserv_id:
+        return AuthResults()
+    trusted = trusted_authserv_id.strip().lower()
     priority = {
         "pass": 3,
         "fail": 4,
@@ -186,6 +202,11 @@ def parse_authentication_results(headers: list[tuple[str, str]]) -> AuthResults:
             first_token = val.strip().split(None, 1)[0].rstrip(";").lower()
             record("spf", first_token)
         elif k == "authentication-results" and val:
+            # Only the header stamped by our own receiving hop counts;
+            # sender-supplied copies carry a different authserv-id.
+            authserv_id = val.strip().split(";", 1)[0].strip().lower()
+            if authserv_id != trusted:
+                continue
             for method, result in _AUTH_RESULT_RE.findall(val):
                 record(method, result)
 
@@ -209,6 +230,7 @@ def parse_email_bytes(
     max_parts: int = MAX_MIME_PARTS,
     max_header_bytes: int = MAX_HEADER_BYTES,
     max_decoded_body_bytes: int = MAX_DECODED_BODY_BYTES,
+    trusted_authserv_id: str | None = None,
 ) -> ParsedEmail:
     """Parse raw RFC 5322 email bytes strictly within resource and safety limits."""
     _check_raw_header_size(raw_eml, max_header_bytes)
@@ -279,6 +301,7 @@ def parse_email_bytes(
                     sha256=hashlib.sha256(raw_bytes).hexdigest(),
                     is_inline=(disposition == "inline"),
                     is_dangerous_inline=_is_dangerous_inline(safe_name, content_type),
+                    content=raw_bytes,
                 )
             )
             return
@@ -297,6 +320,7 @@ def parse_email_bytes(
                     sha256=hashlib.sha256(raw_bytes).hexdigest(),
                     is_inline=(disposition == "inline"),
                     is_dangerous_inline=_is_dangerous_inline(safe_name, content_type),
+                    content=raw_bytes,
                 )
             )
 
@@ -316,7 +340,9 @@ def parse_email_bytes(
         date=_safe_header_str(msg, "Date", max_header_bytes),
         text_plain="\n".join(text_parts),
         text_html="\n".join(html_parts),
-        auth_results=parse_authentication_results(header_pairs),
+        auth_results=parse_authentication_results(
+            header_pairs, trusted_authserv_id=trusted_authserv_id
+        ),
         attachments=attachments,
         part_count=part_count,
         max_depth=observed_max_depth,

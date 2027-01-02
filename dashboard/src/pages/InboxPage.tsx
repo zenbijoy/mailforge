@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Archive, CheckCheck, Paperclip, RotateCcw, ShieldAlert, ShieldCheck, Trash2, AlertTriangle } from 'lucide-react'
 import { mailforgeApi } from '../lib/api'
 import { formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import type { EmailAlias, EmailMessageSummary, MessageFolder } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface InboxPageProps {
   t: (key: I18nKey) => string
@@ -23,9 +24,15 @@ export function InboxPage({ t, searchQuery, refreshTick, onOpenMessage, onToast 
   const [aliases, setAliases] = useState<EmailAlias[]>([])
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const loadSeq = useRef(0)
 
   const load = async () => {
+    const seq = ++loadSeq.current
     setLoading(true)
+    setLoadError(false)
     try {
       const [msgPage, aliasPage] = await Promise.all([
         mailforgeApi.listMessages({
@@ -35,18 +42,46 @@ export function InboxPage({ t, searchQuery, refreshTick, onOpenMessage, onToast 
         }),
         mailforgeApi.listAliases(),
       ])
+      if (seq !== loadSeq.current) return
       setMessages(msgPage.items)
+      setNextCursor(msgPage.next_cursor)
       setAliases(aliasPage.items)
       setSelected(new Set())
     } catch {
-      // Offline banner shows connectivity state
+      if (seq === loadSeq.current) setLoadError(true)
     } finally {
-      setLoading(false)
+      if (seq === loadSeq.current) setLoading(false)
+    }
+  }
+
+  const loadMore = async () => {
+    if (!nextCursor || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const page = await mailforgeApi.listMessages({
+        folder,
+        alias_id: aliasFilter || undefined,
+        q: searchQuery.trim() || undefined,
+        cursor: nextCursor,
+      })
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id))
+        return [...prev, ...page.items.filter((m) => !seen.has(m.id))]
+      })
+      setNextCursor(page.next_cursor)
+    } catch (err) {
+      onToast('error', t('loadFailed'), err instanceof Error ? err.message : undefined)
+    } finally {
+      setLoadingMore(false)
     }
   }
 
   useEffect(() => {
-    void load()
+    // Debounce header search typing; folder/alias changes load immediately
+    // because the timer is short and reset on every keystroke.
+    const id = setTimeout(() => void load(), searchQuery ? 300 : 0)
+    return () => clearTimeout(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folder, aliasFilter, searchQuery, refreshTick])
 
   const toggleSelect = (id: string) => {
@@ -61,8 +96,12 @@ export function InboxPage({ t, searchQuery, refreshTick, onOpenMessage, onToast 
   const runBulk = async (action: 'read' | 'archive' | 'spam' | 'trash' | 'restore' | 'delete') => {
     if (selected.size === 0) return
     try {
-      await mailforgeApi.bulkUpdateMessages(Array.from(selected), action)
-      onToast('success', `Updated ${selected.size} message(s)`)
+      const result = await mailforgeApi.bulkUpdateMessages(Array.from(selected), action)
+      if (result.failed > 0) {
+        onToast('error', `Updated ${result.succeeded} message(s); ${result.failed} failed`)
+      } else {
+        onToast('success', `Updated ${result.succeeded} message(s)`)
+      }
       await load()
     } catch (err) {
       onToast('error', 'Bulk update failed', err instanceof Error ? err.message : undefined)
@@ -101,6 +140,7 @@ export function InboxPage({ t, searchQuery, refreshTick, onOpenMessage, onToast 
               key={f.id}
               type="button"
               onClick={() => setFolder(f.id)}
+              aria-pressed={folder === f.id}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                 folder === f.id
                   ? 'bg-[var(--mf-accent-soft)] border-[var(--mf-accent)] text-[var(--mf-accent)]'
@@ -139,6 +179,9 @@ export function InboxPage({ t, searchQuery, refreshTick, onOpenMessage, onToast 
         )}
       </div>
 
+      {loadError && !loading ? (
+        <LoadError message={t('loadFailed')} retryLabel={t('retry')} onRetry={() => void load()} />
+      ) : (
       <div className="mf-card overflow-hidden">
         {loading ? (
           <div className="p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
@@ -190,7 +233,20 @@ export function InboxPage({ t, searchQuery, refreshTick, onOpenMessage, onToast 
             ))}
           </ul>
         )}
+        {nextCursor && !loading && (
+          <div className="p-3 border-t border-[var(--mf-border)] text-center">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void loadMore()}
+              className="mf-btn-secondary px-4 py-1.5 rounded-lg text-xs font-medium disabled:opacity-60"
+            >
+              {loadingMore ? t('loading') : t('loadMore')}
+            </button>
+          </div>
+        )}
       </div>
+      )}
     </div>
   )
 }

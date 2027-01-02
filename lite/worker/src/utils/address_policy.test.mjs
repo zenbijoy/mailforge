@@ -12,8 +12,13 @@ import {
     buildTombstoneRecord,
     evaluateInboundRecipient,
     isDisabledOutboundRoute,
+    isForbiddenCustomCleanupSql,
     LITE_MAX_RAW_EMAIL_BYTES,
+    readStreamBytesCapped,
+    isValidCleanupDays,
     normalizeAddress,
+    randomStringFromCharset,
+    shouldKeepTransferHistory,
 } from "./address_policy.ts";
 
 test("normalizeAddress handles case, whitespace, and +tag stripping", () => {
@@ -200,4 +205,104 @@ test("evaluateInboundRecipient enforces 1.5 MB cap, normalization, tombstones, u
     if (ok.allowed) {
         assert.equal(ok.addressId, 7);
     }
+});
+
+test("isDisabledOutboundRoute also blocks per-address send settings", () => {
+    assert.equal(isDisabledOutboundRoute("/user_api/address/42/settings"), true);
+    assert.equal(isDisabledOutboundRoute("/user_api/address/42/settings/"), true);
+    assert.equal(isDisabledOutboundRoute("/user_api/settings"), false);
+    assert.equal(isDisabledOutboundRoute("/api/settings"), false);
+});
+
+test("evaluateInboundRecipient rejects reserved recipients even if a row exists", async () => {
+    for (const addr of ["postmaster@example.com", "abuse+tag@example.com", "google@example.com"]) {
+        const res = await evaluateInboundRecipient(addr, 1024, {
+            isTombstoned: async () => false,
+            findActiveAddressId: async () => 1,
+        });
+        assert.equal(res.allowed, false, addr);
+    }
+});
+
+test("readStreamBytesCapped stops at the cap and isForbiddenCustomCleanupSql guards tombstones", async () => {
+    const stream = new ReadableStream({
+        start(controller) {
+            controller.enqueue(new Uint8Array(10));
+            controller.enqueue(new Uint8Array(10));
+            controller.close();
+        },
+    });
+    assert.equal(await readStreamBytesCapped(stream, 15), null);
+    const okStream = new ReadableStream({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode("hello"));
+            controller.close();
+        },
+    });
+    assert.equal(new TextDecoder().decode(await readStreamBytesCapped(okStream, 15)), "hello");
+
+    for (const sql of [
+        "DELETE FROM address_tombstone",
+        "delete from address where id = 1",
+        'DELETE FROM "address_tombstone" WHERE 1=1',
+        "DELETE FROM main.address",
+        "DELETE FROM [address_tombstone]",
+    ]) {
+        assert.equal(isForbiddenCustomCleanupSql(sql), true, sql);
+    }
+    for (const sql of [
+        "DELETE FROM raw_mails WHERE created_at < datetime('now', '-7 day')",
+        "DELETE FROM sendbox WHERE address IN (SELECT name FROM address)",
+        "DELETE FROM address_sender WHERE id = 1",
+    ]) {
+        assert.equal(isForbiddenCustomCleanupSql(sql), false, sql);
+    }
+});
+
+test("isDisabledOutboundRoute normalizes encoded, duplicate-slash, and case variants", () => {
+    for (const path of [
+        "/api/%73end_mail",
+        "//api//send_mail",
+        "/API/SEND_MAIL",
+        "/user_api/address/42/%73ettings",
+    ]) {
+        assert.equal(isDisabledOutboundRoute(path), true, path);
+    }
+    assert.equal(isDisabledOutboundRoute("/api/mails"), false);
+});
+
+test("outbound-disable covers send-allowlist config and per-address sendbox/auto_reply", () => {
+    for (const path of ["/admin/address_sender", "/admin/address_sender/3",
+        "/user_api/address/3/sendbox", "/user_api/address/3/auto_reply",
+        "/ADMIN/Address_Sender"]) {
+        assert.equal(isDisabledOutboundRoute(path), true, path);
+    }
+    assert.equal(isDisabledOutboundRoute("/admin/address"), false);
+    assert.equal(isDisabledOutboundRoute("/user_api/address/3/settings"), true);
+});
+
+test("cleanup days validation rejects NaN, floats, zero and out-of-range", () => {
+    for (const bad of [NaN, Infinity, 0, -1, 1.5, 1001, "30", null, undefined]) {
+        assert.equal(isValidCleanupDays(bad), false, String(bad));
+    }
+    assert.equal(isValidCleanupDays(1), true);
+    assert.equal(isValidCleanupDays(1000), true);
+});
+
+test("transfer history kept by default, explicit false wipes", () => {
+    for (const keep of [undefined, null, true, "true", "yes", "garbage", 1]) {
+        assert.equal(shouldKeepTransferHistory(keep), true, String(keep));
+    }
+    for (const wipe of [false, "false", " FALSE ", "0", "no"]) {
+        assert.equal(shouldKeepTransferHistory(wipe), false, String(wipe));
+    }
+});
+
+test("randomStringFromCharset is exact-length CSPRNG output without zero padding", () => {
+    for (let i = 0; i < 50; i++) {
+        const value = randomStringFromCharset("abcdefghijklmnopqrstuvwxyz0123456789", 12);
+        assert.match(value, /^[a-z0-9]{12}$/);
+    }
+    assert.equal(randomStringFromCharset("ab", 0), "");
+    assert.match(randomStringFromCharset("ab", 64), /^[ab]{64}$/);
 });

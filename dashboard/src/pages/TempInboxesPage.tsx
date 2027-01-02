@@ -5,6 +5,7 @@ import { formatCountdown } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import type { EmailAlias } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface TempInboxesPageProps {
   t: (key: I18nKey) => string
@@ -26,14 +27,17 @@ export function TempInboxesPage({ t, refreshTick, onToast }: TempInboxesPageProp
   const [loading, setLoading] = useState(true)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [waitingId, setWaitingId] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState(false)
+  const [creating, setCreating] = useState(false)
 
   const load = async () => {
     setLoading(true)
+    setLoadError(false)
     try {
       const res = await mailforgeApi.listAliases({ kind: 'temporary' })
       setInboxes(res.items)
     } catch {
-      // Offline banner shows connectivity state
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
@@ -49,12 +53,16 @@ export function TempInboxesPage({ t, refreshTick, onToast }: TempInboxesPageProp
   }, [])
 
   const handleCreate = async () => {
+    if (creating) return
+    setCreating(true)
     try {
       const inbox = await mailforgeApi.createTempInbox(ttl)
       onToast('success', 'Temp inbox created', inbox.address)
       await load()
     } catch (err) {
       onToast('error', 'Failed to create temp inbox', err instanceof Error ? err.message : undefined)
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -116,15 +124,18 @@ export function TempInboxesPage({ t, refreshTick, onToast }: TempInboxesPageProp
           </select>
           <button
             type="button"
+            disabled={creating}
             onClick={handleCreate}
-            className="mf-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium"
+            className="mf-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium disabled:opacity-60"
           >
             <Plus className="h-4 w-4" /> {t('tempCreateBtn')}
           </button>
         </div>
       </div>
 
-      {loading ? (
+      {loadError && !loading ? (
+        <LoadError message={t('loadFailed')} retryLabel={t('retry')} onRetry={() => void load()} />
+      ) : loading ? (
         <div className="mf-card p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
       ) : inboxes.length === 0 ? (
         <div className="mf-card p-10 text-center text-sm text-[var(--mf-text-muted)]">{t('tempEmpty')}</div>
@@ -153,7 +164,7 @@ export function TempInboxesPage({ t, refreshTick, onToast }: TempInboxesPageProp
                   </button>
                   <button
                     type="button"
-                    disabled={waitingId === inbox.id}
+                    disabled={waitingId === inbox.id || countdown === 'Expired'}
                     onClick={() => handleWaitOtp(inbox)}
                     className="mf-btn-primary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs disabled:opacity-60"
                   >

@@ -147,7 +147,15 @@ def normalize_email_address(address: str, *, strip_plus_tag: bool = False) -> st
         raise ValueError("Invalid email address format.")
     local_part = parts[0].lower()
     domain = parts[1].lower()
-    if not _LOCAL_PART_RE.match(local_part) or not _DOMAIN_RE.match(domain):
+    if len(domain) > 253 or len(cleaned) > 254:
+        raise ValueError("Invalid email address format.")
+    if (
+        not _LOCAL_PART_RE.match(local_part)
+        or not _DOMAIN_RE.match(domain)
+        or local_part.startswith(".")
+        or local_part.endswith(".")
+        or ".." in local_part
+    ):
         raise ValueError("Invalid email address format.")
 
     if strip_plus_tag and "+" in local_part:

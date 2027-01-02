@@ -14,9 +14,9 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-mailforge}
       POSTGRES_USER: ${POSTGRES_ADMIN_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}
-      # Non-owner mailforge_app role is created by Alembic migration 0001_initial_rls.py;
-      # set its password after migrating:
-      #   ALTER ROLE mailforge_app LOGIN PASSWORD '<MAILFORGE_APP_DB_PASSWORD>';
+      # RLS roles (mailforge_login/app/system) are created by Alembic
+      # migrations; set the runtime login password after migrating:
+      #   ALTER ROLE mailforge_login LOGIN PASSWORD '<MAILFORGE_LOGIN_DB_PASSWORD>';
     command:
       - "postgres"
       - "-c"

@@ -95,7 +95,9 @@ def verify_totp_code(
 ) -> TotpVerifyResult:
     """Verify RFC 6238 code with +/-skew window and monotonic replay protection."""
     candidate = (code or "").strip().replace(" ", "").replace("-", "")
-    if len(candidate) != digits or not candidate.isdigit():
+    # isdigit() alone accepts non-ASCII digits, which hmac.compare_digest
+    # rejects with TypeError for str inputs; require ASCII digits.
+    if len(candidate) != digits or not candidate.isascii() or not candidate.isdigit():
         return TotpVerifyResult(valid=False)
 
     current_step = compute_totp_step(timestamp, step_seconds)

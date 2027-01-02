@@ -30,17 +30,17 @@ MailForge relies on `SELECT set_config('app.user_id', :uid, true)` inside every 
    ```env
    MF_DATABASE_URL=postgresql+asyncpg://postgres.<project-ref>:<PASSWORD>@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres?ssl=require
    ```
-4. **Run Alembic migrations (`0001_initial_rls` → `0002_mfa_and_push`):**
+4. **Run Alembic migrations (`0001_initial_rls` → `0003_rls_roles_and_stubs`):**
    ```powershell
    cd C:\dev\mailforge\core
    .\.venv\Scripts\alembic.exe -c alembic.ini upgrade head
    ```
-   This creates all **26 tables**, creates the non-owner `mailforge_app` role, and enables **`FORCE ROW LEVEL SECURITY`** on all tenant tables.
-5. **Set password for `mailforge_app` (inside Supabase SQL Editor — never run app as `postgres` superuser!):**
+   This creates all **29 tables**, creates the `mailforge_login`/`mailforge_app`/`mailforge_system` roles (ADR-012), and enables **`FORCE ROW LEVEL SECURITY`** on all tenant tables.
+5. **Set password for `mailforge_login` (inside Supabase SQL Editor — never run app as `postgres` superuser!):**
    ```sql
-   ALTER ROLE mailforge_app WITH LOGIN PASSWORD 'CHANGE_TO_LONG_RANDOM_PASSWORD';
+   ALTER ROLE mailforge_login WITH LOGIN PASSWORD 'CHANGE_TO_LONG_RANDOM_PASSWORD';
    ```
-   Then switch runtime `MF_DATABASE_URL` to use `mailforge_app.<project-ref>` (or `mailforge_app`) instead of `postgres` so RLS is enforced strictly!
+   Then switch runtime `MF_DATABASE_URL` to use `mailforge_login.<project-ref>` (or `mailforge_login`) instead of `postgres` so RLS is enforced strictly! Note: Supabase pooler usernames append the project ref; verify `SET LOCAL ROLE` works through the Session Pooler before relying on it.
 6. **Verify live PostgreSQL RLS isolation test:**
    ```powershell
    $env:MF_TEST_POSTGRES_URL="postgresql+asyncpg://mailforge_app:...@...:5432/postgres?ssl=require"

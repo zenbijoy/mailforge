@@ -55,27 +55,42 @@ function defaultIsVisible(): boolean {
   return document.visibilityState === 'visible'
 }
 
+const sanitizeSteps = (stepsMs: readonly number[] | undefined): readonly number[] => {
+  const valid = (stepsMs ?? []).filter((step) => Number.isFinite(step) && step > 0)
+  return valid.length > 0 ? valid : DEFAULT_POLLING_STEPS_MS
+}
+
 export function computeBackoffInterval(
   stepIndex: number,
   stepsMs: readonly number[] = DEFAULT_POLLING_STEPS_MS,
   jitterRatio = DEFAULT_JITTER_RATIO,
   random: () => number = Math.random,
 ): number {
-  const safeSteps = stepsMs.length > 0 ? stepsMs : DEFAULT_POLLING_STEPS_MS
-  const clampedIndex = Math.max(0, Math.min(stepIndex, safeSteps.length - 1))
+  // A 0/negative/NaN step would schedule a tight retry loop against the
+  // Worker API; fall back to the safe default steps instead.
+  const safeSteps = sanitizeSteps(stepsMs)
+  const safeIndex = Number.isFinite(stepIndex) ? Math.trunc(stepIndex) : 0
+  const clampedIndex = Math.max(0, Math.min(safeIndex, safeSteps.length - 1))
   const base = safeSteps[clampedIndex]
-  if (jitterRatio <= 0) return base
-  const offset = (random() * 2 - 1) * jitterRatio
+  const safeJitter = Number.isFinite(jitterRatio)
+    ? Math.max(0, Math.min(jitterRatio, 0.9))
+    : DEFAULT_JITTER_RATIO
+  if (safeJitter <= 0) return base
+  const roll = random()
+  const safeRoll = Number.isFinite(roll) ? Math.max(0, Math.min(roll, 1)) : 0.5
+  const offset = (safeRoll * 2 - 1) * safeJitter
   return Math.max(1_000, Math.round(base * (1 + offset)))
 }
 
 export function createPollingController(options: PollingControllerOptions): PollingController {
-  const stepsMs = options.stepsMs && options.stepsMs.length > 0
-    ? options.stepsMs
-    : DEFAULT_POLLING_STEPS_MS
+  const stepsMs = sanitizeSteps(options.stepsMs)
   const jitterRatio = options.jitterRatio ?? DEFAULT_JITTER_RATIO
-  const idlePauseMs = options.idlePauseMs ?? DEFAULT_IDLE_PAUSE_MS
-  const minResumeGapMs = options.minResumeGapMs ?? DEFAULT_MIN_RESUME_GAP_MS
+  const idlePauseMs = Number.isFinite(options.idlePauseMs) && (options.idlePauseMs as number) >= 0
+    ? (options.idlePauseMs as number)
+    : DEFAULT_IDLE_PAUSE_MS
+  const minResumeGapMs = Number.isFinite(options.minResumeGapMs) && (options.minResumeGapMs as number) >= 0
+    ? (options.minResumeGapMs as number)
+    : DEFAULT_MIN_RESUME_GAP_MS
   const isEnabled = options.isEnabled ?? (() => true)
   const isVisible = options.isVisible ?? defaultIsVisible
   const now = options.now ?? (() => Date.now())
@@ -91,6 +106,9 @@ export function createPollingController(options: PollingControllerOptions): Poll
   let lastActivityAt = now()
   let pausedByVisibility = false
   let pausedByIdle = false
+  // Bumped by manual refresh / stop so a poll already in flight cannot
+  // overwrite the reset (or reschedule after stop) when it resolves.
+  let generation = 0
 
   const clearTimer = () => {
     if (timer !== null) {
@@ -189,12 +207,13 @@ export function createPollingController(options: PollingControllerOptions): Poll
 
     inFlight = true
     lastPollAt = currentTime
+    const pollGeneration = generation
     try {
       const hasNewMail = await options.onPoll()
-      if (!started) return
+      if (!started || pollGeneration !== generation) return
       recordPollResultInternal(Boolean(hasNewMail))
     } catch {
-      if (!started) return
+      if (!started || pollGeneration !== generation) return
       // Back off to max interval on errors instead of hammering the Worker API.
       stepIndex = stepsMs.length - 1
       nextDueAt = null
@@ -272,6 +291,7 @@ export function createPollingController(options: PollingControllerOptions): Poll
   }
 
   const stop = () => {
+    generation += 1
     started = false
     clearTimer()
     if (typeof document !== 'undefined' && listenerAttached) {
@@ -304,6 +324,7 @@ export function createPollingController(options: PollingControllerOptions): Poll
   }
 
   const recordManualRefresh = (hasNewMail = false) => {
+    generation += 1
     const currentTime = now()
     lastActivityAt = currentTime
     lastPollAt = currentTime

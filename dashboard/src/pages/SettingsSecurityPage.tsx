@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Bell, Download, Fingerprint, Settings, ShieldCheck, Trash2 } from 'lucide-react'
-import { mailforgeApi } from '../lib/api'
+import { ApiError, mailforgeApi } from '../lib/api'
 import { formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
-import { isPushSupported, unsubscribeFromWebPush } from '../lib/push'
+import { isPushSupported, subscribeToWebPush, unsubscribeFromWebPush } from '../lib/push'
 import type { ActiveSessionItem, Locale, Theme, UserSessionInfo } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
 
@@ -37,7 +37,14 @@ export function SettingsSecurityPage({
     return saved !== null ? saved === 'true' : (user.ai_fallback_enabled ?? false)
   })
   const [sessions, setSessions] = useState<ActiveSessionItem[]>([])
+  const [deleteConfirm, setDeleteConfirm] = useState('')
   const [deletePassword, setDeletePassword] = useState('')
+  const [deleting, setDeleting] = useState(false)
+  // Per-section load state: a failed/unavailable endpoint must not render
+  // as "not configured" / "no sessions" (false assurance).
+  const [sectionState, setSectionState] = useState<
+    Record<'sessions' | 'mfa' | 'push', 'ok' | 'error' | 'unavailable'>
+  >({ sessions: 'ok', mfa: 'ok', push: 'ok' })
 
   // Live MFA state
   const [totpEnabled, setTotpEnabled] = useState(Boolean(user.totp_enabled))
@@ -55,7 +62,15 @@ export function SettingsSecurityPage({
   const pushSupported = isPushSupported()
 
   useEffect(() => {
-    mailforgeApi.listSessions().then(setSessions).catch(() => {})
+    const mark = (section: 'sessions' | 'mfa' | 'push') => (err: unknown) =>
+      setSectionState((prev) => ({
+        ...prev,
+        [section]:
+          err instanceof ApiError && (err.status === 404 || err.status === 501)
+            ? 'unavailable'
+            : 'error',
+      }))
+    mailforgeApi.listSessions().then(setSessions).catch(mark('sessions'))
     mailforgeApi
       .getMfaStatus()
       .then((s) => {
@@ -64,11 +79,11 @@ export function SettingsSecurityPage({
         setRecoveryRemaining(s.recovery_codes_remaining)
         setWebauthnAvailable(s.webauthn_available)
       })
-      .catch(() => {})
+      .catch(mark('mfa'))
     mailforgeApi
       .listPushSubscriptions()
       .then((r) => setPushSubs(r.items))
-      .catch(() => {})
+      .catch(mark('push'))
   }, [])
 
   const handleSavePrefs = (nextPrivacy: boolean, nextAi: boolean) => {
@@ -97,8 +112,8 @@ export function SettingsSecurityPage({
       setTotpEnabled(true)
       setSetupData(null)
       setTotpCode('')
-      setRecoveryCodes(res.recovery_codes)
-      setRecoveryRemaining(res.recovery_codes.length)
+      setRecoveryCodes(res.recovery_codes.length > 0 ? res.recovery_codes : null)
+      if (res.recovery_codes.length > 0) setRecoveryRemaining(res.recovery_codes.length)
       onToast('success', 'TOTP 2FA enabled — save your recovery codes offline.')
     } catch (err) {
       onToast('error', 'Verification failed', err instanceof Error ? err.message : undefined)
@@ -167,26 +182,63 @@ export function SettingsSecurityPage({
       const a = document.createElement('a')
       a.href = url
       a.download = `mailforge-export-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.appendChild(a)
       a.click()
-      URL.revokeObjectURL(url)
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 10_000)
       onToast('success', 'Data export downloaded')
     } catch (err) {
       onToast('error', 'Export failed', err instanceof Error ? err.message : undefined)
     }
   }
 
+  const handleEnablePush = async () => {
+    const vapidKey = (import.meta.env.VITE_VAPID_PUBLIC_KEY as string | undefined)?.trim()
+    if (!vapidKey) {
+      onToast('error', 'Web Push is not configured on this deployment (no VAPID key).')
+      return
+    }
+    try {
+      const sub = await subscribeToWebPush(vapidKey)
+      await mailforgeApi.createPushSubscription({
+        endpoint: sub.endpoint,
+        p256dh: sub.keys.p256dh,
+        auth_secret: sub.keys.auth,
+        include_otp: false,
+      })
+      const refreshed = await mailforgeApi.listPushSubscriptions()
+      setPushSubs(refreshed.items)
+      onToast('success', 'Push alerts enabled for this browser')
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        onToast('error', t('featureUnavailable'))
+      } else {
+        onToast('error', 'Push setup failed', err instanceof Error ? err.message : undefined)
+      }
+    }
+  }
+
   const handleDeleteAccount = async () => {
+    if (deleteConfirm.trim() !== 'DELETE') {
+      onToast('error', t('deleteConfirmLabel'))
+      return
+    }
     if (!deletePassword) {
-      onToast('error', 'Enter your password to confirm account deletion')
+      onToast('error', t('deletePasswordLabel'))
+      document.getElementById('delete-password')?.focus()
       return
     }
     if (!window.confirm(t('settingsDeleteWarn'))) return
+    setDeleting(true)
     try {
       await mailforgeApi.deleteAccount(deletePassword)
+      setDeletePassword('')
       onToast('info', 'Account deleted')
       onDeleted()
     } catch (err) {
       onToast('error', 'Deletion failed', err instanceof Error ? err.message : undefined)
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -242,6 +294,11 @@ export function SettingsSecurityPage({
         <h2 className="text-base font-semibold flex items-center gap-2">
           <Fingerprint className="h-4 w-4 text-[var(--mf-accent)]" /> {t('settingsMfaTitle')}
         </h2>
+        {sectionState.mfa !== 'ok' && (
+          <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+            {sectionState.mfa === 'unavailable' ? t('featureUnavailable') : t('loadFailed')}
+          </p>
+        )}
         <div className="flex flex-wrap gap-2 text-xs">
           <StatusBadge
             label={`Passkeys: ${passkeyCount}${webauthnAvailable ? '' : ' (optional extra)'}`}
@@ -277,6 +334,8 @@ export function SettingsSecurityPage({
               <input
                 type="text"
                 inputMode="numeric"
+                autoComplete="one-time-code"
+                aria-label="6-digit TOTP code"
                 placeholder="6-digit code"
                 value={totpCode}
                 onChange={(e) => setTotpCode(e.target.value)}
@@ -297,6 +356,8 @@ export function SettingsSecurityPage({
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <input
               type="text"
+              autoComplete="one-time-code"
+              aria-label="TOTP or recovery code"
               placeholder="TOTP or recovery code"
               value={totpCode}
               onChange={(e) => setTotpCode(e.target.value)}
@@ -337,9 +398,23 @@ export function SettingsSecurityPage({
         <h2 className="text-base font-semibold flex items-center gap-2">
           <Bell className="h-4 w-4 text-[var(--mf-accent)]" /> Web Push Alerts (Metadata-only Default)
         </h2>
+        {sectionState.push !== 'ok' && (
+          <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+            {sectionState.push === 'unavailable' ? t('featureUnavailable') : t('loadFailed')}
+          </p>
+        )}
         <p className="text-xs text-[var(--mf-text-muted)]">
           Browser support: {pushSupported ? 'Available' : 'Not supported in this browser'}. Push alerts never include email bodies or OTP codes unless explicitly opted in.
         </p>
+        {pushSupported && (
+          <button
+            type="button"
+            onClick={() => void handleEnablePush()}
+            className="mf-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium"
+          >
+            <Bell className="h-3.5 w-3.5" /> Enable push alerts on this browser
+          </button>
+        )}
         {pushSubs.length === 0 ? (
           <p className="text-xs text-[var(--mf-text-muted)]">No active push subscriptions registered.</p>
         ) : (
@@ -362,6 +437,11 @@ export function SettingsSecurityPage({
 
       <section className="mf-card p-5 space-y-3">
         <h2 className="text-base font-semibold">{t('settingsSessions')}</h2>
+        {sectionState.sessions !== 'ok' && (
+          <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+            {sectionState.sessions === 'unavailable' ? t('featureUnavailable') : t('loadFailed')}
+          </p>
+        )}
         {sessions.length === 0 ? (
           <p className="text-xs text-[var(--mf-text-muted)]">No additional sessions loaded.</p>
         ) : (
@@ -412,18 +492,36 @@ export function SettingsSecurityPage({
             {t('settingsDeleteAccountBtn')}
           </h2>
           <p className="text-xs text-[var(--mf-text-muted)]">{t('settingsDeleteWarn')}</p>
-          <div className="flex flex-wrap gap-2">
+          <div>
+            <label className="block text-xs font-medium mb-1" htmlFor="delete-password">
+              {t('deletePasswordLabel')}
+            </label>
             <input
+              id="delete-password"
               type="password"
-              placeholder="Confirm password"
+              autoComplete="current-password"
               value={deletePassword}
               onChange={(e) => setDeletePassword(e.target.value)}
               className="mf-input px-3 py-1.5 text-sm"
             />
+            <p className="text-xs text-[var(--mf-text-muted)] mt-1">{t('deletePasswordHint')}</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <label className="sr-only" htmlFor="delete-confirm">{t('deleteConfirmLabel')}</label>
+            <input
+              id="delete-confirm"
+              type="text"
+              autoComplete="off"
+              placeholder={t('deleteConfirmLabel')}
+              value={deleteConfirm}
+              onChange={(e) => setDeleteConfirm(e.target.value)}
+              className="mf-input mf-mono px-3 py-1.5 text-sm"
+            />
             <button
               type="button"
+              disabled={deleting}
               onClick={handleDeleteAccount}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-sm font-medium bg-red-600 text-white hover:bg-red-700"
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-sm font-medium bg-red-600 text-white hover:bg-red-700 disabled:opacity-60"
             >
               <Trash2 className="h-4 w-4" /> {t('settingsDeleteAccountBtn')}
             </button>

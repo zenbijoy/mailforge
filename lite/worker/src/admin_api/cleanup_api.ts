@@ -5,10 +5,11 @@ import { CONSTANTS } from '../constants';
 import { getJsonSetting, saveSetting } from '../utils';
 import { CleanupSettings, CustomSqlCleanup } from '../models';
 import i18n from '../i18n';
+import { isForbiddenCustomCleanupSql } from '../utils/address_policy';
 import { LocaleMessages } from '../i18n/type';
 
 // SQL validation error types
-type SqlValidationError = 'empty' | 'too_long' | 'not_delete' | 'multiple_statements' | 'has_comments';
+type SqlValidationError = 'empty' | 'too_long' | 'not_delete' | 'multiple_statements' | 'has_comments' | 'forbidden_table';
 
 // Normalize SQL: trim and remove trailing semicolon
 const normalizeSql = (sql: string): string => {
@@ -27,6 +28,7 @@ const getValidationErrorMsg = (errorType: SqlValidationError, msgs: LocaleMessag
         case 'not_delete': return msgs.SqlOnlyDeleteMsg;
         case 'multiple_statements': return msgs.SqlSingleStatementMsg;
         case 'has_comments': return msgs.SqlNoCommentsMsg;
+        case 'forbidden_table': return 'Custom SQL cleanup cannot delete from address or address_tombstone (tombstones are permanent)';
     }
 };
 
@@ -53,6 +55,12 @@ export const validateCustomSql = (sql: string): { valid: boolean; errorType?: Sq
     // Only allow single statement (no semicolons after trimming)
     if (trimmedSql.includes(';')) {
         return { valid: false, errorType: 'multiple_statements' };
+    }
+
+    // Tombstones are permanent and address deletion must write one
+    // atomically; neither table may be a custom-cleanup DELETE target.
+    if (isForbiddenCustomCleanupSql(trimmedSql)) {
+        return { valid: false, errorType: 'forbidden_table' };
     }
 
     // Forbid SQL comments
@@ -115,6 +123,13 @@ export default {
     saveCleanup: async (c: Context<HonoCustomType>) => {
         const msgs = i18n.getMessagesbyContext(c);
         const cleanupSetting = await c.req.json<CleanupSettings>();
+        if (!cleanupSetting || typeof cleanupSetting !== 'object' || Array.isArray(cleanupSetting)) {
+            return c.text(msgs.InvalidCleanupConfigMsg, 400);
+        }
+        if (cleanupSetting.customSqlCleanupList !== undefined
+            && !Array.isArray(cleanupSetting.customSqlCleanupList)) {
+            return c.text(msgs.InvalidCleanupConfigMsg, 400);
+        }
 
         // Validate custom SQL cleanup list
         if (cleanupSetting.customSqlCleanupList && cleanupSetting.customSqlCleanupList.length > 0) {

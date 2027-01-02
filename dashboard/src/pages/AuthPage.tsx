@@ -1,10 +1,10 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Lock, Moon, ShieldCheck, Sun } from 'lucide-react'
-import { mailforgeApi, setCsrfToken } from '../lib/api'
+import { mailforgeApi } from '../lib/api'
 import type { I18nKey } from '../lib/i18n'
 import type { Locale, Theme, UserSessionInfo } from '../types'
 
-type AuthMode = 'login' | 'register' | 'forgot' | 'reset'
+type AuthMode = 'login' | 'mfa' | 'register' | 'forgot' | 'reset' | 'verify'
 
 interface AuthPageProps {
   t: (key: I18nKey) => string
@@ -31,9 +31,42 @@ export function AuthPage({
   const [inviteCode, setInviteCode] = useState('')
   const [resetToken, setResetToken] = useState('')
   const [newPassword, setNewPassword] = useState('')
+  const [verifyToken, setVerifyToken] = useState('')
+  const [mfaCode, setMfaCode] = useState('')
+  const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [infoMsg, setInfoMsg] = useState<string | null>(null)
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const verify = params.get('verify_token') ?? params.get('verification_token')
+    const reset = params.get('reset_token')
+    const invite = params.get('invite_code') ?? params.get('invite')
+    if (invite) {
+      setInviteCode(invite)
+      setMode('register')
+    }
+    const modeParam = params.get('mode')
+    if (verify) {
+      setVerifyToken(verify)
+      setMode('verify')
+    } else if (reset) {
+      setResetToken(reset)
+      setMode('reset')
+    } else if (modeParam === 'verify') {
+      setMode('verify')
+    }
+    if (verify || reset || invite) {
+      params.delete('verify_token')
+      params.delete('verification_token')
+      params.delete('reset_token')
+      params.delete('invite_code')
+      params.delete('invite')
+      const qs = params.toString()
+      window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`)
+    }
+  }, [])
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -42,29 +75,62 @@ export function AuthPage({
     setSubmitting(true)
     try {
       if (mode === 'login') {
-        const user = await mailforgeApi.login(email.trim(), password)
-        setCsrfToken(user.csrf_token)
+        const result = await mailforgeApi.login(email.trim(), password)
+        if (result.kind === 'mfa') {
+          // Password accepted; TOTP/recovery code still required. Keep the
+          // password in memory only for the fallback login variant.
+          setMfaChallengeToken(result.challengeToken)
+          setMfaCode('')
+          setMode('mfa')
+        } else {
+          setPassword('')
+          onAuthenticated(result.user)
+        }
+      } else if (mode === 'mfa') {
+        const user = await mailforgeApi.completeMfaLogin({
+          email: email.trim(),
+          password,
+          code: mfaCode,
+          challengeToken: mfaChallengeToken,
+        })
+        setPassword('')
+        setMfaCode('')
+        setMfaChallengeToken(null)
         onAuthenticated(user)
       } else if (mode === 'register') {
-        const user = await mailforgeApi.register({
+        // Core returns only {message}: no session until email verification.
+        const res = await mailforgeApi.register({
           email: email.trim(),
           password,
           display_name: displayName.trim() || null,
           invite_code: inviteCode.trim() || null,
         })
-        setCsrfToken(user.csrf_token)
+        setPassword('')
+        setInfoMsg(res.message || t('authVerifySent'))
         onToast('success', t('authRegisterBtn'))
-        onAuthenticated(user)
+        setMode('verify')
+      } else if (mode === 'verify') {
+        const res = await mailforgeApi.verifyEmail(verifyToken.trim())
+        setVerifyToken('')
+        setInfoMsg(res.message || t('authVerified'))
+        onToast('success', t('authVerified'))
+        setMode('login')
       } else if (mode === 'forgot') {
         const res = await mailforgeApi.forgotPassword(email.trim())
         setInfoMsg(res.message || 'If that account exists, reset instructions have been sent.')
       } else {
         const res = await mailforgeApi.resetPassword(resetToken.trim(), newPassword)
+        setResetToken('')
+        setNewPassword('')
         setInfoMsg(res.message || 'Password updated. You can now sign in.')
         setMode('login')
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Request failed')
+      const message = err instanceof Error ? err.message : 'Request failed'
+      setError(message)
+      if (mode === 'register' && /invite/i.test(message)) {
+        document.getElementById('auth-invite')?.focus()
+      }
     } finally {
       setSubmitting(false)
     }
@@ -152,13 +218,15 @@ export function AuthPage({
         <div className="flex-1 grid place-items-center p-4 sm:p-8">
           <div className="mf-panel-accent w-full max-w-md p-6 sm:p-8">
             <p className="mf-mono text-[10px] uppercase tracking-[0.16em] text-[var(--mf-accent)] mb-1.5">
-              {mode === 'login' ? 'AUTH / SIGN IN' : mode === 'register' ? 'AUTH / ONBOARD' : 'AUTH / RECOVERY'}
+              {mode === 'login' ? 'AUTH / SIGN IN' : mode === 'mfa' ? 'AUTH / TWO-FACTOR' : mode === 'register' ? 'AUTH / ONBOARD' : mode === 'verify' ? 'AUTH / VERIFY' : 'AUTH / RECOVERY'}
             </p>
             <h1 className="text-2xl font-semibold mf-display mb-5">
               {mode === 'login' && t('authSignInTitle')}
+              {mode === 'mfa' && t('authMfaTitle')}
               {mode === 'register' && t('authRegisterTitle')}
               {mode === 'forgot' && t('authForgotTitle')}
               {mode === 'reset' && t('authResetTitle')}
+              {mode === 'verify' && t('authVerifyTitle')}
             </h1>
 
             {error && (
@@ -179,7 +247,7 @@ export function AuthPage({
             )}
 
             <form onSubmit={handleSubmit} className="space-y-4">
-              {mode !== 'reset' && (
+              {(mode === 'login' || mode === 'register' || mode === 'forgot') && (
                 <div>
                   <label htmlFor="auth-email" className="block text-xs font-medium mb-1">
                     {t('authEmail')}
@@ -206,6 +274,7 @@ export function AuthPage({
                     type="password"
                     required
                     minLength={mode === 'register' ? 12 : 1}
+                    maxLength={128}
                     autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -218,7 +287,7 @@ export function AuthPage({
                 <>
                   <div>
                     <label htmlFor="auth-display-name" className="block text-xs font-medium mb-1">
-                      Display name (optional)
+                      {t('authDisplayName')}
                     </label>
                     <input
                       id="auth-display-name"
@@ -232,18 +301,40 @@ export function AuthPage({
                   </div>
                   <div>
                     <label htmlFor="auth-invite" className="block text-xs font-medium mb-1">
-                      {t('authInviteCode')}
+                      {t('authInviteCodeOptional')}
                     </label>
                     <input
                       id="auth-invite"
                       type="text"
-                      required
+                      autoComplete="off"
+                      maxLength={128}
                       value={inviteCode}
                       onChange={(e) => setInviteCode(e.target.value)}
                       className="mf-input mf-mono w-full px-3 py-2 text-sm"
                     />
+                    <p className="text-xs text-[var(--mf-text-muted)] mt-1">{t('authInviteHint')}</p>
                   </div>
                 </>
+              )}
+
+              {mode === 'mfa' && (
+                <div>
+                  <label htmlFor="auth-mfa-code" className="block text-xs font-medium mb-1">
+                    {t('authMfaCode')}
+                  </label>
+                  <input
+                    id="auth-mfa-code"
+                    type="text"
+                    required
+                    autoFocus
+                    autoComplete="one-time-code"
+                    maxLength={64}
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    className="mf-input mf-mono w-full px-3 py-2 text-sm tracking-widest"
+                  />
+                  <p className="text-xs text-[var(--mf-text-muted)] mt-1">{t('authMfaHint')}</p>
+                </div>
               )}
 
               {mode === 'reset' && (
@@ -269,7 +360,8 @@ export function AuthPage({
                       id="auth-new-pass"
                       type="password"
                       required
-                      minLength={10}
+                      minLength={12}
+                      maxLength={128}
                       autoComplete="new-password"
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
@@ -277,6 +369,24 @@ export function AuthPage({
                     />
                   </div>
                 </>
+              )}
+
+              {mode === 'verify' && (
+                <div>
+                  <label htmlFor="auth-verify-token" className="block text-xs font-medium mb-1">
+                    {t('authVerifyToken')}
+                  </label>
+                  <input
+                    id="auth-verify-token"
+                    type="text"
+                    required
+                    autoComplete="one-time-code"
+                    value={verifyToken}
+                    onChange={(e) => setVerifyToken(e.target.value)}
+                    className="mf-input mf-mono w-full px-3 py-2 text-sm"
+                  />
+                  <p className="text-xs text-[var(--mf-text-muted)] mt-1">{t('authVerifyHint')}</p>
+                </div>
               )}
 
               <button
@@ -288,11 +398,15 @@ export function AuthPage({
                   ? t('loading')
                   : mode === 'login'
                     ? t('authSignInBtn')
+                    : mode === 'mfa'
+                      ? t('authMfaBtn')
                     : mode === 'register'
                       ? t('authRegisterBtn')
                       : mode === 'forgot'
                         ? t('authForgotBtn')
-                        : t('authResetBtn')}
+                        : mode === 'verify'
+                          ? t('authVerifyBtn')
+                          : t('authResetBtn')}
               </button>
             </form>
 
@@ -300,7 +414,13 @@ export function AuthPage({
               {mode !== 'login' && (
                 <button
                   type="button"
-                  onClick={() => setMode('login')}
+                  onClick={() => {
+                    setPassword('')
+                    setMfaCode('')
+                    setMfaChallengeToken(null)
+                    setError(null)
+                    setMode('login')
+                  }}
                   className="text-[var(--mf-accent)] hover:underline"
                 >
                   {t('authSwitchLogin')}
@@ -323,6 +443,15 @@ export function AuthPage({
                     {t('authSwitchForgot')}
                   </button>
                 </>
+              )}
+              {mode !== 'verify' && (
+                <button
+                  type="button"
+                  onClick={() => setMode('verify')}
+                  className="text-[var(--mf-text-muted)] hover:underline"
+                >
+                  {t('authVerifyTitle')}
+                </button>
               )}
               {mode === 'forgot' && (
                 <button

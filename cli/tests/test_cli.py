@@ -48,6 +48,10 @@ def _mock_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         assert body == {"local_part": "shop", "notes": "Shop"}
         return httpx.Response(201, json={"id": "al-1", "address": "shop@example.com"})
+    if request.method == "GET" and path == "/api/v1/aliases":
+        return httpx.Response(200, json={"items": [{"id": "al-1", "address": "shop@example.com"}]})
+    if request.method == "DELETE" and path == "/api/v1/aliases/al-1":
+        return httpx.Response(200, json={"deleted": True, "tombstoned": True})
     if request.method == "POST" and path == "/api/v1/aliases/al-1/burn":
         return httpx.Response(200, json={"burned": True, "replaced": True})
     return httpx.Response(404, json={"detail": "Not found"})
@@ -94,7 +98,77 @@ def test_cli_commands(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFix
     assert main(["inbox", "delete", "in-1"], transport=transport) == 0
     assert "Deleted inbox in-1" in capsys.readouterr().out
 
+    assert main(["alias", "list"], transport=transport) == 0
+    assert json.loads(capsys.readouterr().out)["items"][0]["id"] == "al-1"
+
+    assert main(["alias", "delete", "al-1"], transport=transport) == 0
+    assert "Deleted alias al-1" in capsys.readouterr().out
+
 
 def test_cli_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MAILFORGE_API_KEY", raising=False)
     assert main(["inbox", "list"]) == 2
+
+
+def test_cli_argument_validation_exits_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MAILFORGE_API_KEY", "mf_live_cli_test")
+    # Bad TTL / limit are usage errors (exit 2), validated before any request.
+    with pytest.raises(SystemExit) as exc:
+        main(["inbox", "create", "--ttl", "bogus"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        main(["inbox", "create", "--ttl", "10s"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        main(["messages", "list", "--limit", "500"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+
+
+def test_cli_malformed_api_responses_return_1_not_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAILFORGE_API_KEY", "mf_live_cli_test")
+    list_body = httpx.MockTransport(lambda r: httpx.Response(200, json=["not", "dict"]))
+    assert main(["wait-otp", "in-1"], transport=list_body) == 1
+    empty = httpx.MockTransport(lambda r: httpx.Response(204))
+    assert main(["wait-otp", "in-1"], transport=empty) == 1
+    err_list = httpx.MockTransport(lambda r: httpx.Response(500, json=["oops"]))
+    assert main(["inbox", "list"], transport=err_list) == 1
+    err_text = httpx.MockTransport(lambda r: httpx.Response(502, text="bad gateway"))
+    assert main(["inbox", "list"], transport=err_text) == 1
+
+
+def test_cli_quotes_path_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MAILFORGE_API_KEY", "mf_live_cli_test")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.raw_path.decode())
+        return httpx.Response(200, json={"detected": False, "code": None})
+
+    assert main(["wait-otp", "../../aliases"], transport=httpx.MockTransport(handler)) == 1
+    assert seen[0].startswith("/api/v1/temporary-inboxes/..%2F..%2Faliases/wait")
+
+
+def test_wait_timeout_is_usage_error_and_config_validated(monkeypatch) -> None:
+    monkeypatch.setenv("MAILFORGE_API_KEY", "mf_live_test")
+    with pytest.raises(SystemExit) as exc:
+        main(["wait-otp", "in-1", "--timeout", "0"])
+    assert exc.value.code == 2
+    monkeypatch.setenv("MAILFORGE_BASE_URL", "https://user:pass@api.example.com")
+    assert main(["inbox", "list"]) == 2
+
+
+def test_error_detail_terminal_escapes_sanitized(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("MAILFORGE_API_KEY", "mf_live_test")
+    monkeypatch.delenv("MAILFORGE_BASE_URL", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"detail": "bad\x1b[31mred\x07"})
+
+    assert main(["inbox", "list"], transport=httpx.MockTransport(handler)) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\x07" not in err

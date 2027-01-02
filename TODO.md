@@ -48,7 +48,7 @@
 
 ## Phase 6 — Developer platform (complete & verified locally)
 - [x] Scoped `mf_live_` API keys (7 scopes), cursor pagination, `problem+json`, `Idempotency-Key`, `X-RateLimit-*`
-- [x] Full `/api/v1` (**`53` OpenAPI paths**, `core/openapi.json`, incl. `/auth/sessions*`, `/otps`, `/mfa/*`, `/domains*`) + `wait?for=otp&timeout=...` + SSE `/events`
+- [x] Full `/api/v1` (**`55` OpenAPI paths**, `core/openapi.json`, incl. `/auth/sessions*`, `/otps`, `/mfa/*`, `/domains*`) + `wait?for=otp&timeout=...` + SSE `/events`
 - [x] Standard Webhooks HMAC-SHA256 + outbox + retries + rotation + strict SSRF guard (HTTPS:443, private/link-local/CGNAT/IPv6/redirect blocked)
 - [x] OpenAPI-generated cross-tenant **404** isolation sweep passed (`core`: **`51 passed, 1 skipped`**, `ruff` clean; skip = `@pytest.mark.postgres_rls`)
 - [x] Python & TypeScript SDKs, `mailforge` CLI, FastMCP server (strictly 3 safe read/temp-inbox tools w/ untrusted-data notices) — verified aligned w/ `core/openapi.json`
@@ -76,3 +76,12 @@
 - [x] `docs/PHASE10_PRO_MAILBOX.md` (unmodified ARM64 Stalwart 1.x, JMAP/`stalwart-cli` only, MailForge-owned tenancy, MX/SPF/DKIM/DMARC/PTR/TLS, open-relay refusal exit test)
 - [x] `/api/v1/domains*` + DNS TXT/MX/SPF/DKIM/DMARC verifier + `StalwartJmapAdapter` (`/jmap` JSON-RPC only, zero `/api/*` or TOML; cross-tenant `404` tested)
 - [ ] Deploy Stalwart 1.x on TCP-25-capable host & pass external + open-relay refusal tests
+
+## Round 2 bug-fix integration (2027-01-02, branch improve/bug-hunt-2026-12-29, PR #1)
+- [x] System email (Brevo transport, env-gated, fail-closed) for verify/reset + resend endpoint
+- [x] MFA TOTP/recovery challenge at login; invite-only enforcement; DELETE /account password re-auth; real auth rate limiting
+- [x] RLS role model fix (ADR-013, migration 0003); live-PG verified on embedded PostgreSQL 18.6 (102/102); CI PG16 run still pending merge
+- [x] Real webhook outbox dispatch/retries/include_otp, SSE events, web-push + Telegram dispatch, DNS domain verification, encrypted attachment storage/download
+- [x] DB-backed kill switches + idempotency; dashboard MFA/invite/delete/SSE/attachment client flows; lite frontend verified 227/227
+- [x] Root MIT LICENSE added (owner may change); edge/lite/SDK/CLI/MCP fresh-sweep fixes
+- [ ] Owner: merge PR #1, domain + Cloudflare, server, real Brevo key + authenticated sender, VAPID/Telegram tokens, ALTER ROLE mailforge_login password + MF_DATABASE_URL, live exit tests

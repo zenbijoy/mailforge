@@ -193,7 +193,9 @@ def test_mime_parser_limits_and_hostile_fixtures() -> None:
         b"<script>alert(1)</script>\r\n"
         b"--mix--\r\n"
     )
-    parsed = parse_email_bytes(eml)
+    # Auth-Results only trusted from the configured receiving hop.
+    assert parse_email_bytes(eml).auth_results.spf == "none"
+    parsed = parse_email_bytes(eml, trusted_authserv_id="mx.cloudflare.net")
     assert "আপনার লগইন কোড" in parsed.text_plain
     assert "fallback" in parsed.text_plain
     assert parsed.auth_results.spf == "pass"

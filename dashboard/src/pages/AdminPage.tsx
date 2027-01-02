@@ -1,80 +1,29 @@
 import { useEffect, useState } from 'react'
 import { Activity, AlertTriangle, Lock, Power, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { mailforgeApi } from '../lib/api'
-import { formatBytes, formatDateTime } from '../lib/format'
+import { formatDateTime } from '../lib/format'
 import type { I18nKey } from '../lib/i18n'
 import type { AdminOverview } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
+import { LoadError } from '../components/LoadError'
 
 interface AdminPageProps {
   t: (key: I18nKey) => string
   onToast: (tone: 'success' | 'error', title: string, detail?: string) => void
 }
 
-function FuelGauge({ label, value }: { label: string; value: number }) {
-  const clamped = Math.min(100, Math.max(0, value))
-  const segments = 24
-  const filled = Math.round((clamped / 100) * segments)
-  const statusLabel = clamped >= 85 ? 'CRITICAL · PAUSE' : clamped >= 70 ? 'WARN · ALERT' : 'NOMINAL'
-  const statusTone =
-    clamped >= 85
-      ? 'text-red-600 dark:text-red-400'
-      : clamped >= 70
-        ? 'text-amber-600 dark:text-amber-400'
-        : 'text-[var(--mf-ok)]'
-
-  return (
-    <div className="mf-card p-4 space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="mf-mono text-[11px] uppercase tracking-wider font-semibold">{label}</span>
-        <span className={`mf-mono text-lg font-bold ${statusTone}`}>{clamped}%</span>
-      </div>
-
-      {/* 24-segment hardware meter with 70% & 85% markers */}
-      <div className="relative">
-        <div className="flex gap-[2px]" aria-hidden="true">
-          {Array.from({ length: segments }).map((_, i) => {
-            const pctAt = ((i + 1) / segments) * 100
-            const color =
-              pctAt >= 85
-                ? 'bg-red-500'
-                : pctAt >= 70
-                  ? 'bg-amber-500'
-                  : 'bg-emerald-500'
-            return (
-              <span
-                key={i}
-                className={`h-3 flex-1 rounded-[1px] ${
-                  i < filled ? color : 'bg-[var(--mf-surface-muted)] border border-[var(--mf-border)]'
-                }`}
-              />
-            )
-          })}
-        </div>
-        <div className="flex justify-between mf-mono text-[9px] text-[var(--mf-text-muted)] mt-1">
-          <span>0%</span>
-          <span className="text-amber-600 dark:text-amber-400">70% WARN</span>
-          <span className="text-red-600 dark:text-red-400">85% PAUSE</span>
-        </div>
-      </div>
-
-      <p className={`mf-mono text-[10px] font-semibold tracking-wider ${statusTone}`}>
-        {statusLabel}
-      </p>
-    </div>
-  )
-}
-
 export function AdminPage({ t, onToast }: AdminPageProps) {
   const [data, setData] = useState<AdminOverview | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
 
   const load = async () => {
     setLoading(true)
+    setLoadError(false)
     try {
       setData(await mailforgeApi.getAdminOverview())
     } catch {
-      // Offline banner shows connectivity
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
@@ -129,19 +78,33 @@ export function AdminPage({ t, onToast }: AdminPageProps) {
         <p className="font-medium">{t('adminNoMailBanner')}</p>
       </div>
 
+      {data && data.partial_errors && data.partial_errors.length > 0 && (
+        <p role="alert" className="text-xs text-amber-700 dark:text-amber-300">
+          {t('partialLoadWarning')} ({data.partial_errors.join(', ')})
+        </p>
+      )}
+
       {loading ? (
         <div className="mf-card p-8 text-center text-sm text-[var(--mf-text-muted)]">{t('loading')}</div>
-      ) : !data ? (
-        <div className="mf-card p-8 text-center text-sm text-[var(--mf-text-muted)]">
-          Admin telemetry unavailable while offline.
-        </div>
+      ) : loadError || !data ? (
+        <LoadError message={t('loadFailed')} retryLabel={t('retry')} onRetry={() => void load()} />
       ) : (
         <>
-          {/* Free-tier segmented fuel gauges */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <FuelGauge label="Workers req/day" value={data.workers_req_pct} />
-            <FuelGauge label="D1 buffer storage" value={data.d1_storage_pct} />
-            <FuelGauge label="Core DB storage" value={data.db_storage_pct} />
+          {/* Real Core counts (no fabricated free-tier percentages) */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            {[
+              { label: t('adminUsers'), value: data.users_count },
+              { label: t('navAliases'), value: data.aliases_count },
+              { label: 'Tombstoned addresses', value: data.tombstones_count },
+              { label: t('adminAbuseReports'), value: data.open_abuse_reports },
+            ].map((stat) => (
+              <div key={stat.label} className="mf-panel-accent p-4 pl-5">
+                <p className="mf-mono text-[10px] uppercase tracking-wider text-[var(--mf-text-muted)]">
+                  {stat.label}
+                </p>
+                <p className="text-2xl font-semibold mf-mono mt-1">{stat.value}</p>
+              </div>
+            ))}
           </div>
 
           {/* Hardware circuit-breaker kill switches & Canary desk */}
@@ -153,6 +116,7 @@ export function AdminPage({ t, onToast }: AdminPageProps) {
 
               <button
                 type="button"
+                aria-pressed={data.kill_switches.signups_paused}
                 onClick={() => toggleKillSwitch('signups_paused', !data.kill_switches.signups_paused)}
                 className={`w-full flex items-center justify-between px-3.5 py-3 rounded border transition-colors ${
                   data.kill_switches.signups_paused
@@ -177,6 +141,7 @@ export function AdminPage({ t, onToast }: AdminPageProps) {
 
               <button
                 type="button"
+                aria-pressed={data.kill_switches.temp_inboxes_paused}
                 onClick={() =>
                   toggleKillSwitch('temp_inboxes_paused', !data.kill_switches.temp_inboxes_paused)
                 }
@@ -209,24 +174,20 @@ export function AdminPage({ t, onToast }: AdminPageProps) {
             <section className="mf-card p-5 space-y-3 flex flex-col justify-between">
               <div>
                 <h2 className="mf-mono text-[11px] uppercase tracking-[0.14em] font-semibold flex items-center gap-2 mb-3">
-                  <Activity className="h-4 w-4 text-[var(--mf-accent)]" /> Queue & Canary Pulse
+                  <Activity className="h-4 w-4 text-[var(--mf-accent)]" /> {t('adminAbuseReports')}
                 </h2>
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusBadge
-                    label={data.canary_healthy ? 'Canary OK (30m probe)' : 'Canary Alert'}
-                    tone={data.canary_healthy ? 'success' : 'danger'}
-                  />
-                  <StatusBadge
-                    label={`Buffer depth: ${data.pending_buffer_depth}`}
-                    tone={data.pending_buffer_depth > 0 ? 'warning' : 'neutral'}
-                    mono
-                  />
-                </div>
+                <StatusBadge
+                  label={
+                    data.open_abuse_reports > 0
+                      ? `${data.open_abuse_reports} open`
+                      : 'No open reports'
+                  }
+                  tone={data.open_abuse_reports > 0 ? 'warning' : 'success'}
+                />
               </div>
-              <div className="pt-3 border-t border-[var(--mf-border)] flex items-center justify-between text-xs mf-mono text-[var(--mf-text-muted)]">
-                <span>Last canary</span>
-                <span>{formatDateTime(data.canary_last_at)}</span>
-              </div>
+              <p className="text-xs text-[var(--mf-text-muted)] pt-3 border-t border-[var(--mf-border)]">
+                {t('adminNoMailBanner')}
+              </p>
             </section>
           </div>
 
@@ -236,13 +197,18 @@ export function AdminPage({ t, onToast }: AdminPageProps) {
               {t('adminUsers')}
             </h2>
             <ul className="divide-y divide-[var(--mf-border)]">
+              {data.users.length === 0 && (
+                <li className="px-4 py-4 text-xs text-[var(--mf-text-muted)]">No users returned.</li>
+              )}
               {data.users.map((u) => (
                 <li key={u.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-sm">
                   <div>
                     <span className="font-medium">{u.email}</span>{' '}
                     <StatusBadge label={u.status} tone={u.status === 'active' ? 'success' : 'danger'} />
                     <p className="text-xs text-[var(--mf-text-muted)] mf-mono">
-                      {u.alias_count} aliases · {formatBytes(u.storage_bytes)}
+                      {u.display_name ? `${u.display_name} · ` : ''}
+                      {u.is_admin ? 'admin · ' : ''}
+                      {u.is_verified ? 'verified' : 'unverified'}
                     </p>
                   </div>
                   <button
@@ -285,6 +251,9 @@ export function AdminPage({ t, onToast }: AdminPageProps) {
                 {t('adminAuditLogs')}
               </h2>
               <ul className="divide-y divide-[var(--mf-border)] text-xs">
+                {data.audit_logs.length === 0 && (
+                  <li className="p-4 text-[var(--mf-text-muted)]">No audit log entries.</li>
+                )}
                 {data.audit_logs.map((l) => (
                   <li key={l.id} className="p-3 flex justify-between gap-2">
                     <span className="truncate">

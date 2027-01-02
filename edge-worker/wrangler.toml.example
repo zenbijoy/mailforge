@@ -12,7 +12,8 @@ crons = [ "* * * * *" ]
 [vars]
 CORE_INGEST_URL = "https://ingest.example.com"
 # 1.5 MB cap for D1 pending buffer mode (strictly under D1's 2 MB max row/BLOB limit).
-# Raise up to "10485760" (10 MB) only when R2 buffer mode is explicitly enabled.
+# Values above 1900000 are clamped in code: the D1 buffer cannot hold a larger row.
+# (R2 buffer mode is not implemented; ENABLE_R2_BUFFER has no effect.)
 MAX_MESSAGE_BYTES = "1500000"
 INGEST_TIMEOUT_MS = "10000"
 INGEST_MAX_ATTEMPTS = "10"

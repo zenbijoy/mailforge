@@ -72,6 +72,8 @@ TENANT_RLS_TABLES: tuple[str, ...] = (
     "mfa_credentials",
     "mfa_recovery_codes",
     "push_subscriptions",
+    "idempotency_keys",
+    "telegram_subscriptions",
 )
 
 
@@ -323,6 +325,12 @@ class AttachmentMetadata(Base, TimestampMixin):
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     sha256_hex: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Attachment body encrypted with the mailbox DEK (AES-256-GCM, AAD binds
+    # user/message/attachment). NULL for legacy rows and for bodies over
+    # the storage cap: download then stays an honest 501, never empty 200.
+    content_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    content_nonce: Mapped[bytes | None] = mapped_column(LargeBinary(12), nullable=True)
+    content_key_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
 # 11. OtpDetection (code ciphertext encrypted with user DEK — never plaintext)
@@ -450,6 +458,14 @@ class WebhookDelivery(Base, TimestampMixin):
         index=True,
     )
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Everything needed to rebuild the payload on retry/redeliver without
+    # storing an OTP code in plaintext: the code is re-read (decrypted)
+    # from otp_detections at delivery time only when the hook opted in.
+    outbox_event_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True, index=True
+    )
+    message_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, index=True)
+    alias_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -458,7 +474,7 @@ class WebhookDelivery(Base, TimestampMixin):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'delivered', 'retrying', 'dead_letter')",
+            "status IN ('pending', 'delivering', 'delivered', 'retrying', 'dead_letter')",
             name="webhook_delivery_status",
         ),
         Index("ix_webhook_deliveries_status_retry", "status", "next_retry_at"),
@@ -652,9 +668,63 @@ class PushSubscription(Base, TimestampMixin):
     )
     endpoint: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False)
     p256dh: Mapped[str] = mapped_column(String(255), nullable=False)
-    auth_secret: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Legacy plaintext column: new subscriptions store "" here and keep the
+    # auth secret AES-256-GCM-encrypted with the mailbox DEK below.
+    # Pre-0003 rows are re-encrypted opportunistically on first dispatch.
+    auth_secret: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    auth_secret_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    auth_secret_nonce: Mapped[bytes | None] = mapped_column(LargeBinary(12), nullable=True)
+    auth_secret_key_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     include_otp: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_error_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     __table_args__ = (Index("ix_push_subscriptions_user_enabled", "user_id", "enabled"),)
+
+
+# 27. SystemSetting (operator kill switches — DB-backed, shared by all
+# processes; not tenant data, so no RLS, but only app/system roles granted)
+class SystemSetting(Base, TimestampMixin):
+    __tablename__ = "system_settings"
+
+    key: Mapped[str] = mapped_column(String(96), primary_key=True)
+    value_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+
+
+# 28. IdempotencyKey (DB-backed replay store, tenant-scoped + RLS)
+class IdempotencyKey(Base, TimestampMixin):
+    __tablename__ = "idempotency_keys"
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid7)
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    route: Mapped[str] = mapped_column(String(128), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    payload_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    response_json: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "route", "idempotency_key", name="idempotency_user_route_key"),
+        Index("ix_idempotency_keys_expires_at", "expires_at"),
+    )
+
+
+# 29. TelegramSubscription (opt-in receive-only alerts, tenant-scoped + RLS)
+class TelegramSubscription(Base, TimestampMixin):
+    __tablename__ = "telegram_subscriptions"
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid7)
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chat_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    include_otp: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_error_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "chat_id", name="telegram_user_chat"),
+        Index("ix_telegram_subscriptions_user_enabled", "user_id", "enabled"),
+    )

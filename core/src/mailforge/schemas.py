@@ -43,6 +43,20 @@ class ResetPasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=12, max_length=128)
 
 
+class ResendVerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(..., min_length=5, max_length=254)
+
+
+class MfaLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_token: str = Field(..., min_length=16, max_length=512)
+    code: str | None = Field(default=None, min_length=6, max_length=16)
+    recovery_code: str | None = Field(default=None, min_length=6, max_length=32)
+
+
 class UserMeResponse(BaseModel):
     id: UUID
     email: str
@@ -51,6 +65,28 @@ class UserMeResponse(BaseModel):
     display_name: str | None = None
     locale: str = "en"
     created_at: datetime
+
+
+class LoginResponse(BaseModel):
+    """Login result.
+
+    Without MFA: ``mfa_required=false`` plus the user fields (same shape
+    as ``UserMeResponse`` plus the flag) and session cookies are set.
+    With a verified TOTP credential: ``mfa_required=true`` plus a
+    short-lived ``mfa_challenge_token``; NO session cookie is set until
+    ``POST /auth/login/mfa`` succeeds with a TOTP or recovery code.
+    """
+
+    mfa_required: bool = False
+    mfa_challenge_token: str | None = None
+    mfa_challenge_expires_in: int | None = None
+    id: UUID | None = None
+    email: str | None = None
+    is_verified: bool | None = None
+    is_admin: bool | None = None
+    display_name: str | None = None
+    locale: str = "en"
+    created_at: datetime | None = None
 
 
 class GenericMessageResponse(BaseModel):
